@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>CProjectLauncher</string>
+    <key>CFBundleDisplayName</key><string>CProjectLauncher</string>
+    <key>CFBundleIdentifier</key><string>com.local.cprojectlauncher</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleVersion</key><string>4.0</string>
+    <key>CFBundleShortVersionString</key><string>4.0</string>
+    <key>CFBundleExecutable</key><string>CProjectLauncher</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSDocumentsFolderUsageDescription</key><string>Le lanceur crée et liste des projets dans le dossier que tu choisis.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Le lanceur crée et liste des projets dans le dossier que tu choisis.</string>
+    <key>NSHumanReadableCopyright</key><string>Usage personnel</string>
+</dict>
+</plist>
