@@ -1,0 +1,29 @@
+[Unit]
+Description=Simulateur STM32F746G-DISCO (Node.js)
+After=network.target
+
+[Service]
+User=simstm32
+Group=simstm32
+WorkingDirectory=/opt/simstm32
+ExecStart=/usr/bin/env node /opt/simstm32/server.js
+Restart=on-failure
+Environment=PORT=3101
+Environment=HOST=127.0.0.1
+# Durcissement : le service sert des fichiers en lecture seule et n'écrit nulle part
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# Le service ne peut parler qu'à la machine elle-même (Apache) : aucun accès au reste du réseau
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=100M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
