@@ -198,9 +198,14 @@ enum CMSISDriverTemplates {
         if options.contains(where: { $0.kind == .adc }) { list.append("Device:STM32Cube HAL:ADC") }
         // FreeRTOS : le tick HAL passe sur TIM6 (le SysTick revient au noyau).
         if rtos.isOn { list.append("Device:STM32Cube HAL:TIM"); list += rtos.components }
-        // Les drivers CMSIS du DFP (USART, SPI…) dépendent du bas niveau LL:RCC.
+        // Les drivers CMSIS du DFP (USART, SPI…) s'appuient sur le bas niveau LL.
+        // LL:RCC exige lui-même LL:Common, LL:PWR et LL:UTILS : on les liste tous
+        // pour que le gestionnaire RTE n'ait plus rien à résoudre.
         if options.contains(where: { [.uart, .spi, .i2c, .can].contains($0.kind) }) {
-            list.append("Device:STM32Cube LL:RCC")
+            list += ["Device:STM32Cube LL:Common",
+                     "Device:STM32Cube LL:PWR",
+                     "Device:STM32Cube LL:RCC",
+                     "Device:STM32Cube LL:UTILS"]
         }
         // Pour chaque driver coché : son module HAL requis (ce que « Resolve »
         // ajouterait) PUIS le composant driver lui-même. En listant le module HAL
