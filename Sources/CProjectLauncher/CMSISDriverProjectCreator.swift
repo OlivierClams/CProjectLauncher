@@ -10,6 +10,7 @@ enum CMSISDriverProjectCreator {
         device: STM32PackDevice,
         selection: Set<String>,
         rtos: RTOSChoice = .none,
+        gpioStarter: Bool = false,
         in directory: URL,
         progress: @escaping (String) -> Void
     ) throws -> CSolutionCreationResult {
@@ -19,7 +20,9 @@ enum CMSISDriverProjectCreator {
         guard let board = DriverBoard.forDevice(device) else {
             throw CSolutionProjectError.fileSystem("CMSIS-Driver n'est proposé que pour la F4 et la F7.")
         }
-        let options = board.selected(selection)
+        // Base « GPIO seule » : pas de drivers CMSIS ni de réglage RTE_Device.h,
+        // juste la HAL (toujours présente) et un main.c mono-broche.
+        let options = gpioStarter ? [] : board.selected(selection)
 
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
@@ -40,7 +43,9 @@ enum CMSISDriverProjectCreator {
         var files: [(String, String)] = [
             (solution, CSolutionTemplates.csolution(device: device, projectName: name)),
             ("\(name).cproject.yml", CMSISDriverTemplates.cproject(projectName: name, options: options, rtos: rtos)),
-            ("main.c", CMSISDriverTemplates.mainC(projectName: name, device: device, board: board, options: options, rtos: rtos) + "\n"),
+            ("main.c", (gpioStarter
+                        ? CMSISDriverTemplates.gpioStarterMainC(projectName: name, device: device, rtos: rtos)
+                        : CMSISDriverTemplates.mainC(projectName: name, device: device, board: board, options: options, rtos: rtos)) + "\n"),
             ("syscalls.c", CSolutionTemplates.syscallsC),
             (".gitignore", CSolutionTemplates.gitignore),
             (script, CSolutionTemplates.patchLinkerScript),

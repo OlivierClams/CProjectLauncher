@@ -1,8 +1,14 @@
-# CProjectLauncher 4.0
+# CProjectLauncher 4.1
 
-> **Une seule version, de macOS 12 Monterey à macOS 27 Golden Gate.** Le lanceur détecte la version de macOS au démarrage et l'affiche sous son titre (ex. « Version 4.0 · macOS 27.0 Golden Gate · API macOS 14+ »). Il utilise les API récentes sur macOS 14 et plus, les anciennes sur macOS 12 et 13 (`MacOSCompat.swift`). Il se compile aussi bien avec les outils de Monterey (Swift 5.7) qu'avec ceux de Golden Gate.
+> **Une seule version, de macOS 12 Monterey à macOS 27 Golden Gate.** Le lanceur détecte la version de macOS au démarrage et l'affiche sous son titre (ex. « Version 4.1 · macOS 27.0 Golden Gate · API macOS 14+ »). Il utilise les API récentes sur macOS 14 et plus, les anciennes sur macOS 12 et 13 (`MacOSCompat.swift`). Il se compile aussi bien avec les outils de Monterey (Swift 5.7) qu'avec ceux de Golden Gate.
 
 Lanceur macOS (SwiftUI) qui crée des projets prêts à ouvrir dans VS Code : programmes C pour le Mac, projets STM32 sans CubeMX et projets ESP32 (PlatformIO). Il réunit l'ancien **CProjectLauncher** et **STM32KeilStudioLauncher**.
+
+## Nouveautés de la 4.1
+
+- **Base « GPIO seule » dans l'onglet STM32 · CMSIS-Driver** : case « Base GPIO seule (1 broche, HAL) » qui génère un projet minimal, sans driver CMSIS ni réglage `RTE_Device.h`. Le `main.c` configure une sortie TOR en HAL (`HAL_GPIO_Init` / `HAL_GPIO_TogglePin`) et la fait clignoter — PI1/LD1 sur F7, PD12 sur F4, broche paramétrable par `GPIO_PORT`/`GPIO_PIN`/`GPIO_CLOCK()`.
+- **Trois variantes de noyau** pour cette base : super-boucle (`HAL_Delay`), CMSIS-RTOS2 (`osDelay`) et FreeRTOS natif (`vTaskDelay`). En FreeRTOS, le temps système HAL reste sur TIM6, donc `HAL_Init()` ne touche pas au SysTick du noyau.
+- La HAL GPIO (Common/Cortex/RCC/PWR/GPIO) et le `stm32f<..>xx_hal_conf.h` étant déjà fournis à tout projet CMSIS-Driver, l'option s'appuie dessus : rien à cocher ni à configurer en plus.
 
 ## Nouveautés de la 4.0
 

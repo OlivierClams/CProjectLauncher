@@ -374,6 +374,126 @@ enum CMSISDriverTemplates {
         """
     }
 
+    /// Base « GPIO (sortie TOR) en HAL », une seule broche. main.c minimal et
+    /// autonome, calqué sur une démo GPIO HAL classique : horloge système (PLL),
+    /// une broche configurée en sortie push-pull, clignotement. Variante selon le
+    /// noyau (super-boucle, CMSIS-RTOS2, FreeRTOS natif). Les composants HAL
+    /// Common/Cortex/RCC/PWR/GPIO et le stm32f<..>xx_hal_conf.h sont déjà fournis
+    /// à tout projet CMSIS-Driver (voir `components`), donc rien à cocher en plus.
+    /// En FreeRTOS, le temps système HAL est sur TIM6 (fichier timebase ajouté par
+    /// le créateur) : HAL_Init() ne touche donc pas au SysTick du noyau.
+    static func gpioStarterMainC(projectName: String, device: STM32PackDevice, rtos: RTOSChoice = .none) -> String {
+        let f7 = device.family == "F7"
+        let port = f7 ? "I" : "D"
+        let bit  = f7 ? "1" : "12"
+        let pinComment = f7 ? "PI1 = LD1 (LED verte, aussi D13)" : "PD12 = LED verte"
+        let halHeader = "stm32\(device.family.lowercased())xx_hal.h"
+        let clock = clockConfigC(family: device.family)   // définit system_clock_config()
+
+        let header = """
+        /* \(projectName) — base GPIO (sortie TOR) en HAL, une seule broche.
+         * Généré par CProjectLauncher. Broche de démo : \(pinComment).
+         * Pour une autre sortie : change GPIO_PORT, GPIO_PIN et GPIO_CLOCK().
+         */
+        #include "\(halHeader)"
+        """
+
+        let defines = """
+        #define GPIO_PORT     GPIO\(port)
+        #define GPIO_PIN      GPIO_PIN_\(bit)
+        #define GPIO_CLOCK()  __HAL_RCC_GPIO\(port)_CLK_ENABLE()
+
+        static void gpio_init(void) {
+            GPIO_CLOCK();
+            GPIO_InitTypeDef io = {0};
+            io.Pin   = GPIO_PIN;
+            io.Mode  = GPIO_MODE_OUTPUT_PP;
+            io.Pull  = GPIO_NOPULL;
+            io.Speed = GPIO_SPEED_FREQ_LOW;
+            HAL_GPIO_Init(GPIO_PORT, &io);
+            HAL_GPIO_WritePin(GPIO_PORT, GPIO_PIN, GPIO_PIN_RESET);
+        }
+        """
+
+        switch rtos {
+        case .none:
+            return """
+            \(header)
+
+            \(clock)
+
+            \(defines)
+
+            int main(void) {
+                HAL_Init();                /* NVIC, base de temps (SysTick) */
+                system_clock_config();     /* PLL : passe à la pleine fréquence */
+                SystemCoreClockUpdate();
+                gpio_init();
+                for (;;) {
+                    HAL_GPIO_TogglePin(GPIO_PORT, GPIO_PIN);
+                    HAL_Delay(500);
+                }
+            }
+            """
+        case .cmsisRTOS2:
+            return """
+            \(header)
+            #include "cmsis_os2.h"
+
+            \(clock)
+
+            \(defines)
+
+            static void blink_task(void *arg) {
+                (void)arg;
+                gpio_init();
+                for (;;) {
+                    HAL_GPIO_TogglePin(GPIO_PORT, GPIO_PIN);
+                    osDelay(500);
+                }
+            }
+
+            int main(void) {
+                HAL_Init();                /* temps système HAL sur TIM6 (projet FreeRTOS) */
+                system_clock_config();
+                SystemCoreClockUpdate();
+                osKernelInitialize();
+                osThreadNew(blink_task, NULL, NULL);
+                osKernelStart();
+                for (;;) { }
+            }
+            """
+        case .freertosNative:
+            return """
+            \(header)
+            #include "FreeRTOS.h"
+            #include "task.h"
+
+            \(clock)
+
+            \(defines)
+
+            static void blink_task(void *arg) {
+                (void)arg;
+                gpio_init();
+                for (;;) {
+                    HAL_GPIO_TogglePin(GPIO_PORT, GPIO_PIN);
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                }
+            }
+
+            int main(void) {
+                HAL_Init();                /* temps système HAL sur TIM6 (projet FreeRTOS) */
+                system_clock_config();
+                SystemCoreClockUpdate();
+                (void)xTaskCreate(blink_task, "blink", 192, NULL, 2, NULL);
+                vTaskStartScheduler();
+                for (;;) { }           /* atteint seulement si l'ordonnanceur ne démarre pas */
+            }
+            """
+        }
+    }
+
     /// main.c de démonstration : seuls les blocs des options cochées sont
     /// gardés (voir CMSISDriverMainTemplate). Le premier UART coché sert de
     /// console (printf), le second renvoie en écho ce qu'il reçoit.

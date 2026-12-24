@@ -165,16 +165,25 @@ static void gpio_init(void) {
 typedef struct {
     ARM_DRIVER_USART *drv;
     volatile uint8_t  tx_done;
-    volatile uint8_t  rx_done;
-    uint8_t           rx_char;
+    uint8_t           rx_char;             /* octet en cours de réception (1 par Receive) */
+    volatile uint16_t rx_head, rx_tail;    /* tampon circulaire rempli en interruption */
+    uint8_t           rx_buf[64];
 } uart_port_t;
 
+/* Réception robuste : on réarme Receive() AUSSITÔT dans l'interruption et on empile
+ * l'octet dans un tampon circulaire. La réception reste donc toujours active, ce qui
+ * évite les pertes par dépassement (overrun) quand plusieurs octets arrivent en rafale
+ * (collage, envoi groupé) alors que la tâche ne lit que de temps en temps. */
 static void uart_on_event(uart_port_t *u, uint32_t event) {     /* appelée en interruption */
     if (event & ARM_USART_EVENT_SEND_COMPLETE)    { u->tx_done = 1; }
-    if (event & ARM_USART_EVENT_RECEIVE_COMPLETE) { u->rx_done = 1; }
+    if (event & ARM_USART_EVENT_RECEIVE_COMPLETE) {
+        uint16_t next = (uint16_t)((u->rx_head + 1u) % sizeof(u->rx_buf));
+        if (next != u->rx_tail) { u->rx_buf[u->rx_head] = u->rx_char; u->rx_head = next; }  /* empile (ignore si plein) */
+        u->drv->Receive(&u->rx_char, 1);    /* réarme immédiatement */
+    }
 }
 
-static uart_port_t s_con = { &{{UART_DRV}}, 0, 0, 0 };         /* console : printf */
+static uart_port_t s_con = { &{{UART_DRV}}, 0 };              /* console : printf */
 static void con_event(uint32_t event) { uart_on_event(&s_con, event); }
 
 static int uart_open(uart_port_t *u, ARM_USART_SignalEvent_t cb) {
@@ -197,11 +206,11 @@ static void uart_write(uart_port_t *u, const void *data, uint32_t len) {
     }
 }
 
+/* Lecture non bloquante : -1 si le tampon de réception est vide. */
 static int uart_getc(uart_port_t *u) {
-    if (!u->rx_done) { return -1; }
-    int c = u->rx_char;
-    u->rx_done = 0;
-    u->drv->Receive(&u->rx_char, 1);
+    if (u->rx_tail == u->rx_head) { return -1; }
+    int c = u->rx_buf[u->rx_tail];
+    u->rx_tail = (uint16_t)((u->rx_tail + 1u) % sizeof(u->rx_buf));
     return c;
 }
 

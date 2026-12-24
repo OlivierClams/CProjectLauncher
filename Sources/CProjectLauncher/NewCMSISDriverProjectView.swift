@@ -12,6 +12,8 @@ struct NewCMSISDriverProjectView: View {
         Set(DriverBoard.forDevice(NewCMSISDriverProjectView.devices[0])?.options.map { $0.id } ?? [])
     /// Noyau temps réel : aucun (super-boucle), CMSIS-RTOS2 ou FreeRTOS natif.
     @State private var rtos: RTOSChoice = .none
+    /// Base « GPIO seule » : main.c mono-broche en HAL, sans démo périphériques.
+    @State private var gpioStarter: Bool = false
     @State private var projectURL: URL?
     @State private var statusMessage: String = ""
     @State private var log: String = ""
@@ -78,6 +80,19 @@ struct NewCMSISDriverProjectView: View {
                 Text(optionsNote)
                     .font(.caption)
                     .foregroundColor(.secondary)
+            }
+            .disabled(gpioStarter)
+            .opacity(gpioStarter ? 0.45 : 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Base GPIO seule (1 broche, HAL)", isOn: $gpioStarter)
+                    .disabled(isWorking || projectURL != nil)
+                if gpioStarter {
+                    Text("Projet minimal : aucun driver CMSIS ni réglage RTE_Device.h, juste la HAL GPIO (toujours incluse) et le stm32\(selectedDevice.family.lowercased())xx_hal_conf.h fourni. Le main.c configure une sortie TOR et la fait clignoter (PI1/LD1 sur F7, PD12 sur F4), à adapter. Les périphériques cochés ci-dessus sont ignorés ; le noyau temps réel choisi s'applique.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -166,11 +181,12 @@ struct NewCMSISDriverProjectView: View {
         let device = selectedDevice
         let chosen = selection
         let chosenRTOS = rtos
+        let gpioOnly = gpioStarter
         let directoryURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let result = try CMSISDriverProjectCreator.create(projectName: name, device: device, selection: chosen,
-                                                                  rtos: chosenRTOS, in: directoryURL) { step in
+                                                                  rtos: chosenRTOS, gpioStarter: gpioOnly, in: directoryURL) { step in
                     DispatchQueue.main.async { statusMessage = step }
                 }
                 DispatchQueue.main.async {
