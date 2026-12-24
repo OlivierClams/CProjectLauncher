@@ -1,7 +1,7 @@
 // Carte STM32F746G-DISCO : mémoire, bus et périphériques du STM32F746NG.
 import { CortexM7, BusFault, CpuHalt, SystemReset } from './cpu.js';
 import { parseFirmware } from './loader.js';
-import { FT5336, DroneScene, VL53L5CX, LSM6DSO, MPU6050, DCMotor } from './devices.js';
+import { FT5336, DroneScene, VL53L5CX, LSM6DSO, MPU6050, LSM6DS33, LIS3MDL, ImuRig, DCMotor } from './devices.js';
 export { DCMotor };
 
 const KB = 1024, MB = 1024 * 1024;
@@ -1091,7 +1091,8 @@ export class Board {
     this.i2c3.attach(0x38, this.touch);
     // scène et capteurs externes (branchés à la demande sur I2C1 = D14/D15)
     this.scene = new DroneScene();
-    this.sensors = { vl53: new VL53L5CX(this, this.scene), lsm: new LSM6DSO(this, this.scene), mpu: new MPU6050(this, this.scene) };
+    this.imuRig = new ImuRig();   // support d'orientation 3D du MinIMU-9 (onglet dédié)
+    this.sensors = { vl53: new VL53L5CX(this, this.scene), lsm: new LSM6DSO(this, this.scene), mpu: new MPU6050(this, this.scene), minimuImu: new LSM6DS33(this, this.imuRig), minimuMag: new LIS3MDL(this, this.imuRig) };
     this.storageNames = [
       [0x40002800, 'RTC'], [0x40002C00, 'WWDG'], [0x40003C00, 'SPI3'], [0x40004000, 'SPDIFRX'],
       [0x40006400, 'CAN1'], [0x40006800, 'CAN2'], [0x40006C00, 'HDMI-CEC'], [0x40007400, 'DAC'], [0x40002400, 'LPTIM1'],

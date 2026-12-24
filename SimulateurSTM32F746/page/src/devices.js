@@ -113,6 +113,17 @@ function rotMatrix(rollDeg, pitchDeg) {
     [-sp, cp * sr, cp * cr],
   ];
 }
+// Ajoute le lacet (rotation autour de l'axe vertical z du monde) : R3 = Rz(lacet)·R(roulis,tangage).
+// Avec lacet = 0 on retrouve rotMatrix. La 3e colonne (gravité) reste indépendante du lacet.
+function rotMatrix3(rollDeg, pitchDeg, yawDeg) {
+  const M = rotMatrix(rollDeg, pitchDeg);
+  const y = (yawDeg || 0) * Math.PI / 180, cy = Math.cos(y), sy = Math.sin(y);
+  return [
+    [cy * M[0][0] - sy * M[1][0], cy * M[0][1] - sy * M[1][1], cy * M[0][2] - sy * M[1][2]],
+    [sy * M[0][0] + cy * M[1][0], sy * M[0][1] + cy * M[1][1], sy * M[0][2] + cy * M[1][2]],
+    M[2],
+  ];
+}
 function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
 
 // ============================================================================ VL53L5CX
@@ -361,16 +372,13 @@ export class VL53L5CX {
 // ============================================================================ centrales inertielles
 function imuReadings(scene, t, noise) {
   const st = scene.state(t);
-  const R = rotMatrix(st.roll, st.pitch);
-  // force spécifique dans le monde (z vers le haut) : a + g ; ici z monde vers le bas pour le ToF,
-  // on raisonne donc avec l'accélération verticale vers le haut a = d²h/dt²
-  const fWorld = [0, 0, st.a + 9.81];
-  // la carte capteur a son axe z vers le haut (opposé à l'axe optique du ToF)
-  // projection dans le repère capteur : f_s = R^T f_w (rotation identique au ToF)
-  const fs = [R[0][2] * fWorld[2], R[1][2] * fWorld[2], R[2][2] * fWorld[2]];
+  const R = rotMatrix3(st.roll, st.pitch, st.yaw || 0);
+  // force spécifique = (accél. linéaire + gravité) exprimée dans le repère capteur = R·f_monde.
+  const fWorld = [st.ax || 0, st.ay || 0, st.a + 9.81];
+  const fs = [0, 1, 2].map((i) => R[i][0] * fWorld[0] + R[i][1] * fWorld[1] + R[i][2] * fWorld[2]);
   const sa = 0.03 * noise, sg = 0.2 * noise;
   const acc = [fs[0] + scene.accBias[0] + sa * gauss(), fs[1] + scene.accBias[1] + sa * gauss(), fs[2] + scene.accBias[2] + sa * gauss()];
-  const gyr = [st.rollRate + sg * gauss(), st.pitchRate + sg * gauss(), sg * gauss()];
+  const gyr = [st.rollRate + sg * gauss(), st.pitchRate + sg * gauss(), (st.yawRate || 0) + sg * gauss()];
   return { acc, gyr, temp: 27 + 0.2 * gauss() * noise };
 }
 
@@ -462,6 +470,94 @@ export class MPU6050 extends RegDevice {
       const word = r < 0x41 ? d.a[(r - 0x3B) >> 1] : r < 0x43 ? d.t : d.g[(r - 0x43) >> 1];
       return (r & 1) ? word & 0xFF : (word >> 8) & 0xFF;
     }
+    return this.regs[r];
+  }
+}
+
+// Support d'orientation 3D du MinIMU-9 : l'utilisateur règle roulis/tangage/lacet ;
+// les vitesses angulaires (gyro) sont la dérivée temporelle, calculées par tick() à chaque
+// frame. Expose state() (pour les capteurs) et truth() (valeurs idéales pour l'affichage).
+export class ImuRig {
+  constructor() {
+    this.roll = 0; this.pitch = 0; this.yaw = 0; this.rr = 0; this.pr = 0; this.yr = 0; this._last = null;
+    this.imuNoise = 1; this.accBias = [0, 0, 0];
+    this.lin = [0, 0, 0];   // accélération linéaire soutenue (monde, m/s²) réglée aux curseurs
+    this.imp = [0, 0, 0];   // secousse transitoire (décroît à chaque tick)
+  }
+  linVec() { return [this.lin[0] + this.imp[0], this.lin[1] + this.imp[1], this.lin[2] + this.imp[2]]; }
+  state() { const L = this.linVec(); return { roll: this.roll, pitch: this.pitch, yaw: this.yaw, rollRate: this.rr, pitchRate: this.pr, yawRate: this.yr, a: L[2], ax: L[0], ay: L[1], h: 1, v: 0 }; }
+  shake() { this.imp = [0, 1, 2].map(() => (Math.random() * 2 - 1) * 14); }   // impulsion ~1,4 g aléatoire
+  tick(dt) {
+    if (this._last && dt > 1e-4) {
+      const w = (a, b) => { let d = a - b; while (d > 180) d -= 360; while (d < -180) d += 360; return d; };
+      this.rr = w(this.roll, this._last.r) / dt; this.pr = w(this.pitch, this._last.p) / dt; this.yr = w(this.yaw, this._last.y) / dt;
+    } else { this.rr = this.pr = this.yr = 0; }
+    this._last = { r: this.roll, p: this.pitch, y: this.yaw };
+    for (let i = 0; i < 3; i++) if (Math.abs(this.imp[i]) > 0.01) this.imp[i] *= 0.55; else this.imp[i] = 0;  // décroissance de la secousse
+  }
+  // vecteur du repère capteur -> monde (sensor->world = Rᵀ), pour le dessin 3D
+  toWorld(v) {
+    const R = rotMatrix3(this.roll, this.pitch, this.yaw);
+    return [0, 1, 2].map((i) => v[0] * R[0][i] + v[1] * R[1][i] + v[2] * R[2][i]);
+  }
+  // valeurs idéales (sans bruit) : accéléro (g), gyro (°/s), magnéto (gauss), cap (°)
+  truth() {
+    const R = rotMatrix3(this.roll, this.pitch, this.yaw);
+    const toSensor = (v) => [0, 1, 2].map((i) => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]);
+    const L = this.linVec(), g0 = 9.80665;
+    const acc = toSensor([L[0] / g0, L[1] / g0, L[2] / g0 + 1]);   // gravité + accél. linéaire, en g
+    const B = 0.48, dip = 60 * Math.PI / 180;
+    const mag = toSensor([B * Math.cos(dip), 0, -B * Math.sin(dip)]);
+    const heading = ((Math.atan2(mag[1], mag[0]) * 180 / Math.PI) % 360 + 360) % 360;  // cap au repos (atan2 My,Mx)
+    return { acc, gyr: [this.rr, this.pr, this.yr], mag, heading };
+  }
+}
+
+// ============================================================================ Pololu MinIMU-9 v5
+// LSM6DS33 (ST) — accéléro+gyro du MinIMU-9 v5, adresse 0x6B (SA0 haut sur la carte Pololu),
+// WHO_AM_I 0x69. Carte de registres identique au LSM6DSO : on réutilise toute la logique,
+// seuls l'adresse et l'identifiant changent.
+export class LSM6DS33 extends LSM6DSO {
+  constructor(board, scene) { super(board, scene); this.addr7 = 0x6B; this.regs[0x0F] = 0x69; }
+  resetRegs() { super.resetRegs(); this.regs[0x0F] = 0x69; }
+}
+
+// LIS3MDL (ST) — magnétomètre 3 axes du MinIMU-9 v5, adresse 0x1E, WHO_AM_I 0x3D.
+// Modélise le champ magnétique terrestre (cap nord fixe, inclinaison ~60°, ~0,48 G)
+// tourné dans le repère capteur selon l'attitude de la scène : utile pour une démo de
+// compensation d'inclinaison / cap. Auto-incrément des registres toléré avec ou sans MSB.
+export class LIS3MDL extends RegDevice {
+  constructor(board, scene) { super(128); this.board = board; this.scene = scene; this.addr7 = 0x1E; this.powered = true; this.resetRegs(); }
+  present() { return this.powered; }
+  resetRegs() { this.regs.fill(0); this.regs[0x0F] = 0x3D; this.regs[0x20] = 0x10; this.regs[0x22] = 0x03; this.last = -1; this.latched = null; }
+  odr() { return [0.625, 1.25, 2.5, 5, 10, 20, 40, 80][(this.regs[0x20] >> 2) & 7]; }  // CTRL_REG1 DO
+  sampleIdx() {
+    const md = this.regs[0x22] & 3;                 // CTRL_REG3 MD : 3 = power-down
+    if (md === 3) return -1;
+    const f = this.odr(); return f ? Math.floor(this.board.time * f) : 0;
+  }
+  field() {
+    const idx = this.sampleIdx();
+    if (this.latched && this.latched.idx === idx) return this.latched.m;
+    const st = this.scene.state(this.board.time), R = rotMatrix3(st.roll, st.pitch, st.yaw || 0);
+    const B = 0.48, dip = 60 * Math.PI / 180;        // ~0,48 G, inclinaison 60° ; monde : x = nord, z = haut
+    const mW = [B * Math.cos(dip), 0, -B * Math.sin(dip)];              // nord (x) + plongée (−z)
+    const ms = [0, 1, 2].map((i) => R[i][0] * mW[0] + R[i][1] * mW[1] + R[i][2] * mW[2]);  // champ dans le repère capteur = R·m_w
+    const fs = [4, 8, 12, 16][(this.regs[0x21] >> 5) & 3];             // CTRL_REG2 pleine échelle (gauss)
+    const sens = { 4: 6842, 8: 3421, 12: 2281, 16: 1711 }[fs];         // LSB/gauss
+    const sn = 0.004 * this.scene.imuNoise;
+    const clamp = (x) => Math.max(-32768, Math.min(32767, Math.round(x)));
+    const m = ms.map((x) => clamp((x + sn * gauss()) * sens));
+    this.latched = { idx, m };
+    return m;
+  }
+  writeReg(r, v) { r &= 0x7F; if (r === 0x21 && (v & 0x04)) { this.resetRegs(); return; } this.regs[r] = v; }  // SOFT_RST
+  readReg(r) {
+    r &= 0x7F;
+    if (r === 0x0F) return 0x3D;
+    if (r === 0x27) { const idx = this.sampleIdx(); return (idx >= 0 && idx !== this.last) ? 0x0F : 0x08; }  // STATUS : ZYXDA + xyz
+    if (r >= 0x28 && r <= 0x2D) { const m = this.field(); if (r >= 0x2C) this.last = this.sampleIdx(); const w = m[(r - 0x28) >> 1]; return (r & 1) ? (w >> 8) & 0xFF : w & 0xFF; }
+    if (r === 0x2E || r === 0x2F) { const t = 250; return (r & 1) ? (t >> 8) & 0xFF : t & 0xFF; }  // TEMP_OUT ~ constant
     return this.regs[r];
   }
 }

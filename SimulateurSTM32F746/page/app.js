@@ -133,12 +133,48 @@ board.usart1.out = (c) => serialChar('u1', c);
 board.usart6.out = (c) => {
   serialChar('u6', c);
   if (board._uart6Echo) board.usart6.receive([c]);     // cavalier D1<->D0 : TX reboucle sur RX
-  for (const d of comps) if (d.type === 'serial6') serial6OnTx(d, c);
+  for (const d of comps) { if (d.type === 'serial6') serial6OnTx(d, c); else if (d.type === 'dfplayer') dfplayerOnTx(d, c); }
 };
 // Octet émis par le MCU reçu par un module série : alimente la ligne affichée + voyant.
 function serial6OnTx(d, c) {
   d._rxline = (c === 10 || c === 13) ? '' : (d._rxline || '') + String.fromCharCode(c);
   d._rxAt = board.time;
+}
+// DFPlayer Mini : décodage des trames série 10 octets 0x7E 0xFF 0x06 CMD FB PH PL CKH CKL 0xEF.
+function dfplayerOnTx(d, c) {
+  const b = d._df || (d._df = []);
+  if (c === 0x7E) b.length = 0;                // début de trame
+  b.push(c & 0xFF);
+  if (b.length === 10 && b[0] === 0x7E && b[9] === 0xEF) { dfApply(d, b[3], (b[5] << 8) | b[6]); d._df = []; }
+  else if (b.length > 10) d._df = [];
+  d._dfAt = board.time;
+}
+// Audio réel : les MP3 chargés (carte SD virtuelle) sont joués sur les HP de l'ordinateur.
+function dfAudio(d) {
+  if (typeof Audio === 'undefined') return null;
+  if (!d._audio) { d._audio = new Audio(); d._audio.addEventListener('ended', () => { if (!d._audio.loop && d.state === 'play') d.state = 'stop'; }); }
+  return d._audio;
+}
+function dfVol(d) { const a = d._audio; if (a) a.volume = Math.max(0, Math.min(1, (d.vol || 0) / 30)); }
+function dfPlayTrack(d, n) {
+  const f = d._files && d._files[n - 1]; const a = dfAudio(d); if (!a) return;
+  if (!f) { a.pause(); return; }                 // piste absente : rien à jouer (l'état reste « play »)
+  a.src = f.url; a.loop = !!d.loop; a.currentTime = 0; dfVol(d); a.play().catch(() => {});
+}
+function dfApply(d, cmd, param) {
+  switch (cmd) {
+    case 0x03: case 0x12: case 0x13: case 0x14: case 0x0F: d.track = param || 1; d.state = 'play'; d.loop = false; dfPlayTrack(d, d.track); break;  // lire piste
+    case 0x08: d.track = param || d.track || 1; d.state = 'play'; d.loop = true; dfPlayTrack(d, d.track); break;                                   // boucle
+    case 0x06: d.vol = Math.max(0, Math.min(30, param)); dfVol(d); break;                                     // volume absolu
+    case 0x04: d.vol = Math.min(30, (d.vol || 0) + 1); dfVol(d); break;                                       // volume +
+    case 0x05: d.vol = Math.max(0, (d.vol || 0) - 1); dfVol(d); break;                                        // volume -
+    case 0x0D: d.state = 'play'; { const a = dfAudio(d); if (a) (a.src ? a.play().catch(() => {}) : dfPlayTrack(d, d.track || 1)); } break;        // lecture/reprise
+    case 0x0E: d.state = 'pause'; d._audio && d._audio.pause(); break;                                        // pause
+    case 0x16: d.state = 'stop'; d.track = 0; if (d._audio) { d._audio.pause(); d._audio.currentTime = 0; } break;  // stop
+    case 0x01: d.track = (d.track || 0) + 1; d.state = 'play'; dfPlayTrack(d, d.track); break;                // suivant
+    case 0x02: d.track = Math.max(1, (d.track || 1) - 1); d.state = 'play'; dfPlayTrack(d, d.track); break;   // précédent
+  }
+  d._cmdAt = board.time; d._lastCmd = cmd;
 }
 function flushMonitor() {
   for (const k in SER) { const Q = SER[k]; if (Q.raw) { feed(Q, Q.raw); Q.raw = ''; } }
@@ -188,18 +224,14 @@ function pinVoltage(name) {
 // Sources virtuelles de l'oscilloscope : sorties analogiques de composants qui ne sont
 // pas sur le connecteur Arduino (ex. VOUTA/VOUTB du MCP4822). Renvoie [[valeur, libellé]…].
 function scopeSources() {
-  const dacs = comps.filter((c) => c.type === 'mcp4822'), mDac = dacs.length > 1;
-  const regs = comps.filter((c) => c.type === 'spi595'), mReg = regs.length > 1, out = [];
+  const dacs = comps.filter((c) => c.type === 'mcp4822'), mDac = dacs.length > 1, out = [];
   for (const c of dacs) { const t = mDac ? ` #${c.id}` : ''; out.push([`dacA:${c.id}`, `MCP4822${t} VOUTA`], [`dacB:${c.id}`, `MCP4822${t} VOUTB`]); }
-  for (const c of regs) { const t = mReg ? ` #${c.id}` : ''; for (let n = 0; n < 8; n++) out.push([`q595:${c.id}:${n}`, `74HC595${t} Q${n}`]); }
   return out;
 }
 // Tension (V) d'une source virtuelle, ou null si le nom n'en est pas une.
 function sourceVoltage(name) {
-  let m = /^dac([AB]):(\d+)$/.exec(name);
+  const m = /^dac([AB]):(\d+)$/.exec(name);
   if (m) { const c = comps.find((x) => x.id === +m[2] && x.type === 'mcp4822'); return c ? (m[1] === 'A' ? c._va : c._vb) || 0 : 0; }
-  m = /^q595:(\d+):(\d+)$/.exec(name);
-  if (m) { const c = comps.find((x) => x.id === +m[1] && x.type === 'spi595'); return c ? (((c._byte || 0) >> +m[2]) & 1) * 3.3 : 0; }   // sortie Qn : niveau logique
   return null;
 }
 const readScope = (pin) => { const v = sourceVoltage(pin); return v !== null ? v : pinVoltage(pin); };
@@ -329,30 +361,46 @@ document.querySelectorAll('#bottom [data-b]').forEach((b) => b.onclick = () => {
 document.querySelectorAll('aside [data-p]').forEach((b) => b.onclick = () => {
   document.querySelectorAll('aside [data-p]').forEach((x) => x.setAttribute('aria-selected', x === b));
   document.querySelectorAll('aside .pane').forEach((p) => p.classList.toggle('show', p.id === 'p-' + b.dataset.p));
+  if (b.dataset.p === 'imu') imuRefresh();
 });
 
 // ---------------------------------------------------------------- dessin de l'établi
 const svg = $('svg');
-const HDR = { x: 40, y: 486 };
+// Connecteur Arduino à droite de la carte (carte pleine taille à gauche).
+// On respecte la disposition réelle de la STM32F746G-DISCO : regroupement par connecteur
+// (CN6/CN5 = alim + analogiques, CN7/CN4 = numériques), nombre de broches et espacement
+// relatif des connecteurs. Notation simple : nom Arduino + port STM32 (sans les fonctions).
+const XA = 690, XD = 1045;       // colonnes des plots : alim/analogiques (CN6/CN5) et numériques (CN7/CN4) — écart ×2,5
+const RROW = { D15: 50, D14: 72, D13: 138, D12: 160, D11: 182, D10: 204, D9: 226, D8: 248, D7: 292, D6: 314, D5: 336, D4: 358, D3: 380, D2: 402, D1: 424, D0: 446 };
+// La colonne alim/analogique (CN6/CN5) est décalée vers le bas : sur la vraie carte la colonne
+// numérique (CN7/CN4) est plus haute et les deux colonnes s'alignent par le bas.
+// Le bas du connecteur (rail CN4, y≈458) est aligné sur le bas de la carte (y=458).
+const LROW = { '3V3': 202, '5V': 224, GND: 246, GND2: 268, A0: 334, A1: 356, A2: 378, A3: 400, A4: 422, A5: 444 };
 function pinPos(name) {
-  const d = ['D15', 'D14', 'D13', 'D12', 'D11', 'D10', 'D9', 'D8', 'D7', 'D6', 'D5', 'D4', 'D3', 'D2', 'D1', 'D0'];
-  const a = ['A0', 'A1', 'A2', 'A3', 'A4', 'A5'];
-  let i = d.indexOf(name);
-  if (i >= 0) return { x: HDR.x + 34 + i * 36 + (i >= 8 ? 14 : 0), y: HDR.y + 46 };
-  i = a.indexOf(name);
-  if (i >= 0) return { x: HDR.x + 34 + i * 36, y: HDR.y + 132 };
-  i = ['3V3', '5V', 'GND', 'GND2'].indexOf(name);
-  return { x: HDR.x + 34 + (6 + i) * 36 + 14, y: HDR.y + 132 };
+  if (RROW[name] != null) return { x: XD, y: RROW[name] };
+  if (LROW[name] != null) return { x: XA, y: LROW[name] };
+  return { x: XD, y: 96 };
+}
+// Une broche : plot + nom Arduino et port STM32 empilés à droite (notation simple).
+function pinRow(n, x, y, label, port, clickable, pwr) {
+  const plot = `<rect x="${x - 10}" y="${y - 10}" width="20" height="20" rx="2.5" fill="#0c0d0f" stroke="#3a3e46"/><rect x="${x - 3.5}" y="${y - 3.5}" width="7" height="7" fill="${pwr ? '#9a8a6a' : '#c9a15b'}"/>`;
+  const t1 = `<text x="${x + 15}" y="${y - (port ? 1 : -4)}" font-size="11" fill="${clickable ? '#e9e5dc' : '#6f655c'}">${label}</text>`;
+  const t2 = port ? `<text x="${x + 15}" y="${y + 11}" font-size="9" fill="#8f8b83">${port}</text>` : '';
+  const inner = `${plot}${t1}${t2}`;
+  return clickable ? `<g class="pin" data-pin="${n}" style="cursor:pointer">${inner}</g>` : `<g>${inner}</g>`;
 }
 function staticBoard() {
-  const d = ['D15', 'D14', 'D13', 'D12', 'D11', 'D10', 'D9', 'D8', 'D7', 'D6', 'D5', 'D4', 'D3', 'D2', 'D1', 'D0'];
-  const pins = [...d, 'A0', 'A1', 'A2', 'A3', 'A4', 'A5'].map((n) => {
-    const p = pinPos(n), top = n[0] === 'D';
-    return `<g class="pin" data-pin="${n}"><rect x="${p.x - 11}" y="${p.y - 11}" width="22" height="22" rx="3" fill="#0c0d0f" stroke="#3a3e46"/><rect x="${p.x - 4}" y="${p.y - 4}" width="8" height="8" fill="#c9a15b"/>
-      <text x="${p.x}" y="${top ? p.y - 18 : p.y + 27}" text-anchor="middle" font-size="12" fill="#e9e5dc">${n}</text>
-      <text x="${p.x}" y="${top ? p.y - 31 : p.y + 40}" text-anchor="middle" font-size="9.5" fill="#8f8b83">${PIN[n].stm}</text></g>`;
-  }).join('');
-  const pw = [['3V3', '3V3'], ['5V', '5V'], ['GND', 'GND'], ['GND2', 'GND']].map(([n, lbl]) => { const p = pinPos(n); return `<g class="pin" data-pin="${n}"><rect x="${p.x - 11}" y="${p.y - 11}" width="22" height="22" rx="3" fill="#0c0d0f" stroke="#3a3e46"/><rect x="${p.x - 4}" y="${p.y - 4}" width="8" height="8" fill="#9a8a6a"/><text x="${p.x}" y="${p.y + 27}" text-anchor="middle" font-size="11" fill="#8f8b83">${lbl}</text></g>`; }).join('');
+  // Numériques (CN7 D15..D8 puis CN4 D7..D0), nom + port à droite du plot.
+  const rPins = Object.keys(RROW).map((n) => pinRow(n, XD, RROW[n], n, PIN[n].stm, true, false)).join('');
+  const rDec = [['AVDD', 94], ['GND', 116]].map(([t, y]) => pinRow(t, XD, y, t, '', false, false)).join('');
+  // Analogiques (CN5) + alimentation (CN6) sur la colonne de gauche du bloc connecteur.
+  const lAna = ['A0', 'A1', 'A2', 'A3', 'A4', 'A5'].map((n) => pinRow(n, XA, LROW[n], n, PIN[n].stm, true, false)).join('');
+  const lPwr = [['3V3', 202], ['5V', 224], ['GND', 246], ['GND2', 268]].map(([n, y]) => pinRow(n, XA, y, n === 'GND2' ? 'GND' : n, '', true, true)).join('');
+  const lDec = [['IOREF', 158], ['NRST', 180], ['VIN', 290]].map(([t, y]) => pinRow(t, XA, y, t, '', false, true)).join('');
+  // Rails noirs des connecteurs + repères CNx (espacement relatif conforme à la carte réelle :
+  // colonne numérique plus haute, colonnes alignées par le bas ; bas du connecteur aligné sur le bas de la carte).
+  const rail = (x, y1, y2, lab) => `<rect x="${x - 13}" y="${y1}" width="26" height="${y2 - y1}" rx="4" fill="#0c0d10" stroke="#30343b"/><text x="${x}" y="${y1 - 6}" text-anchor="middle" font-size="11" font-weight="700" fill="#8f8b83">${lab}</text>`;
+  const rails = rail(XD, 40, 260, 'CN7') + rail(XD, 282, 458, 'CN4') + rail(XA, 148, 302, 'CN6') + rail(XA, 324, 456, 'CN5');
   return `
   <defs>
     <linearGradient id="pcb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d2024"/><stop offset="1" stop-color="#121416"/></linearGradient>
@@ -363,7 +411,7 @@ function staticBoard() {
   <rect x="26" y="28" width="630" height="430" rx="14" fill="url(#pcb)" stroke="#3a3f47" stroke-width="2"/>
   <circle cx="44" cy="46" r="7" fill="#0b0c0e" stroke="#555a62"/><circle cx="638" cy="46" r="7" fill="#0b0c0e" stroke="#555a62"/>
   <circle cx="44" cy="440" r="7" fill="#0b0c0e" stroke="#555a62"/><circle cx="638" cy="440" r="7" fill="#0b0c0e" stroke="#555a62"/>
-  <rect x="62" y="20" width="44" height="22" rx="3" fill="url(#metal)"/><text x="84" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">ST-LINK USB</text>
+  <g id="btn-stlink" style="cursor:pointer"><title>Analyseurs : afficher / masquer le moniteur série, le traceur et l'oscilloscope (plus de place pour l'établi)</title><rect x="54" y="2" width="60" height="58" rx="4" fill="transparent"/><text x="84" y="13" text-anchor="middle" font-size="9.5" font-weight="700" fill="#e0a458">Analyseurs</text><rect x="62" y="20" width="44" height="22" rx="3" fill="url(#metal)"/><text x="84" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">ST-LINK USB</text></g>
   <rect x="128" y="18" width="62" height="26" rx="3" fill="url(#metal)"/><text x="159" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">Ethernet</text>
   <rect x="58" y="68" width="524" height="314" rx="6" fill="#060708" stroke="#2c3036"/>
   <rect x="70" y="80" width="500" height="290" rx="2" fill="#0a0b0c"/>
@@ -373,9 +421,7 @@ function staticBoard() {
   <g id="btn-reset" style="cursor:pointer"><rect x="590" y="172" width="44" height="44" rx="6" fill="#2a2d33" stroke="#4a4f58"/><circle cx="612" cy="194" r="13" fill="#111" stroke="#3a3a3a" stroke-width="2"/><text x="612" y="232" text-anchor="middle" font-size="10.5" fill="#e9e5dc">RESET</text></g>
   <rect x="603" y="262" width="18" height="10" rx="2" fill="#1c3b25"/><circle id="ld1glow" cx="612" cy="267" r="22" fill="url(#glow)" color="#3dff7a" opacity="0"/><text x="612" y="292" text-anchor="middle" font-size="10.5" fill="#e9e5dc">LD1</text>
   <rect x="603" y="318" width="18" height="10" rx="2" fill="#3b1c1c"/><circle cx="612" cy="323" r="16" fill="url(#glow)" color="#ff3b30" opacity=".6"/><text x="612" y="348" text-anchor="middle" font-size="10.5" fill="#e9e5dc">alim.</text>
-  <rect x="${HDR.x}" y="${HDR.y}" width="${36 * 16 + 14 + 28}" height="186" rx="10" fill="#1b1d21" stroke="#30343b"/>
-  <text x="${HDR.x + 36 * 16 + 28}" y="${HDR.y + 176}" text-anchor="end" font-size="12" fill="#8f8b83">Connecteur Arduino (face arrière de la carte)</text>
-  ${pins}${pw}
+  ${rails}${rPins}${rDec}${lAna}${lPwr}${lDec}
   <g id="jumpers"></g><g id="wires"></g><g id="comps"></g>`;
 }
 svg.innerHTML = staticBoard();
@@ -384,27 +430,71 @@ function placeLCD() {
   Object.assign($('lcd').style, { left: 80 * k + 'px', top: 89 * k + 'px', width: 480 * k + 'px', height: 272 * k + 'px' });
   Object.assign($('lcdmsg').style, { left: 80 * k + 'px', top: (89 + 120) * k + 'px', width: 480 * k + 'px' });
 }
-const ro = new ResizeObserver(() => { placeLCD(); drawPlot(); drawScope(); }); ro.observe($('bench')); ro.observe($('plot')); ro.observe($('scope'));
+// Hauteur du viewBox de l'établi. Quand #bottom est masqué, l'établi s'allonge VERS LE BAS
+// pour occuper la hauteur libérée : le haut (carte, connecteurs) reste à la même place et à
+// la même taille (échelle largeur/1100 inchangée), seule la zone basse — celle des composants —
+// s'agrandit. Quand #bottom est affiché, on revient au 1100×700 d'origine.
+let benchH = 700;
+function fitBench() {
+  const bench = $('bench'), bw = $('benchwrap');
+  let newH = 700;
+  if (bw.classList.contains('monhidden')) {
+    const W = bench.clientWidth;
+    if (W) {
+      const avail = window.innerHeight - bench.getBoundingClientRect().top - 16;
+      newH = Math.max(700, Math.round(avail * 1100 / W));
+    } else { newH = benchH; }
+  }
+  if (newH === benchH && svg.getAttribute('viewBox') === `0 0 1100 ${benchH}`) return;
+  benchH = newH;
+  bench.style.aspectRatio = `1100 / ${benchH}`;
+  svg.setAttribute('viewBox', `0 0 1100 ${benchH}`);
+}
+const ro = new ResizeObserver(() => { fitBench(); placeLCD(); drawPlot(); drawScope(); });
+ro.observe($('bench')); ro.observe($('plot')); ro.observe($('scope'));
+window.addEventListener('resize', () => { fitBench(); placeLCD(); });
 
 // ---------------------------------------------------------------- composants
+// Icônes SVG des composants (rendu identique sur toutes les plateformes).
+// Carte capteur (breakout) : couleur du PCB + puce + rangée de pastilles + repère XYZ.
+const imuIcon = (c) => `<svg viewBox="0 0 30 24" width="36" height="29" fill="none"><rect x="2" y="2.5" width="26" height="19" rx="2.5" fill="${c}"/><rect x="11.5" y="8.5" width="7" height="7" rx="1" fill="#1b1b1b"/><g fill="#00000066">${[6, 10, 14, 18, 22].map((x) => `<circle cx="${x}" cy="19" r="1.1"/>`).join('')}</g><g stroke="#ffffffdd" stroke-width="1" stroke-linecap="round"><path d="M24 15v-4M24 15l-3 1.8M24 15l2.2-2.2"/></g></svg>`;
+const ledIcon = `<svg viewBox="0 0 24 24" width="28" height="28"><path d="M7 11a5 5 0 0 1 10 0v3.2H7z" fill="#e05a4d"/><path d="M8.3 7.4a3.2 3.2 0 0 1 2-1.6" stroke="#ffffff88" stroke-width="1.1" fill="none" stroke-linecap="round"/><rect x="6.2" y="13.8" width="11.6" height="2.4" rx="1" fill="#e8a33d"/><rect x="9" y="16" width="1.6" height="6" rx=".7" fill="#e8c23d"/><rect x="13.4" y="16" width="1.6" height="6" rx=".7" fill="#e8c23d"/></svg>`;
+const dacIcon = `<svg viewBox="0 0 28 24" width="36" height="30" fill="none" stroke="#e9e5dc" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="6" width="13" height="12" rx="1.5"/><path d="M6.5 6V3.6M10 6V3.6M6.5 18v2.4M10 18v2.4"/>${[9, 12, 15].map((y) => `<path d="M3.5 ${y}h-1.6M16.5 ${y}h2.4"/>`).join('')}<text x="10" y="14" text-anchor="middle" font-size="5.6" font-weight="700" fill="#e9e5dc" stroke="none">DAC</text><path d="M19.5 12h5.5M22 9l3 3-3 3" stroke-linejoin="round"/></svg>`;
+// VL53L5CX : télémètre laser ToF — cône IR émis (vert) + cône réfléchi (orange) vers une cible.
+const vl53Icon = `<svg viewBox="0 0 32 24" width="40" height="30" fill="none"><rect x="28.5" y="2" width="2.6" height="20" rx="1" fill="#cfcac0"/><path d="M6 16 L29.5 9 L29.5 15 Z" fill="#2ecc71" opacity=".4"/><path d="M29.5 12 L6 5 L6 11 Z" fill="#e67e22" opacity=".4"/><path d="M6 16 L29.5 12" stroke="#27ae60" stroke-width="1"/><path d="M29.5 12 L6 8" stroke="#d35400" stroke-width="1"/><rect x="1.5" y="3" width="6" height="18" rx="1.5" fill="#2b2e34" stroke="#5a5f68"/><circle cx="4.5" cy="8" r="1.8" fill="#0b0c0e" stroke="#8a8e94" stroke-width=".7"/><circle cx="4.5" cy="16" r="1.8" fill="#0b0c0e" stroke="#8a8e94" stroke-width=".7"/></svg>`;
+// Moteur à courant continu : symbole « M » dans un cercle, avec bout d'arbre.
+const motorIcon = `<svg viewBox="0 0 28 24" width="34" height="29" fill="none"><circle cx="12.5" cy="12" r="9.5" fill="#3a3f47" stroke="#9a9ea6" stroke-width="1.4"/><rect x="21" y="10.3" width="6" height="3.4" rx="1" fill="#9a9ea6"/><text x="12.5" y="16.4" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e9e5dc">M</text></svg>`;
+// LED RGB traversante (4 pattes : R, commun +, G, B) — dôme translucide + collerette orange.
+const rgbLedIcon = `<svg viewBox="0 0 24 32" width="30" height="40" fill="none"><path d="M5 14 V8 a7 7 0 0 1 14 0 V14 Z" fill="#e4e6e8" stroke="#c4c7cb" stroke-width=".6"/><ellipse cx="9.8" cy="7" rx="2.4" ry="3.4" fill="#f4f5f6" opacity=".7"/><ellipse cx="12" cy="14.3" rx="9" ry="2.6" fill="#e08a3c" stroke="#c6742a" stroke-width=".5"/><rect x="6.3" y="16" width="1.7" height="8.5" rx=".6" fill="#e03b2e"/><rect x="9.9" y="16" width="1.9" height="12" rx=".6" fill="#8a8e94"/><rect x="13.5" y="16" width="1.7" height="9.6" rx=".6" fill="#35c94a"/><rect x="17" y="16" width="1.7" height="8.5" rx=".6" fill="#2e6fe0"/></svg>`;
+const uartIcon = `<svg viewBox="0 0 28 24" width="36" height="29" fill="none" stroke="#5aa9e6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9l9 8h3M24 16l-2.6-.5M24 16l-.5-2.6"/><path d="M3 16h9l9-8h3M24 8l-2.6.5M24 8l-.5 2.6"/></svg>`;
+// DFPlayer Mini : module MP3 (PCB bleu + carte microSD + haut-parleur + note).
+const dfplayerIcon = `<svg viewBox="0 0 30 24" width="36" height="29" fill="none"><rect x="2" y="3" width="26" height="18" rx="2" fill="#1f5c8a" stroke="#123a5c"/><rect x="4.5" y="6.5" width="8" height="11" rx="1" fill="#0c0c0e" stroke="#2a4a66"/><circle cx="21.5" cy="12" r="5.5" fill="#2a2d33" stroke="#7a8794" stroke-width="1"/><circle cx="21.5" cy="12" r="2" fill="#15171a"/><path d="M14.4 15 V8.4 l2.6 -0.6 V14" stroke="#e0a458" stroke-width="1.1" fill="none" stroke-linecap="round"/><circle cx="14" cy="15.2" r="1.1" fill="#e0a458"/><circle cx="17" cy="14.4" r="1.1" fill="#e0a458"/></svg>`;
+// Joystick numérique : socle carré, manche rond, 4 flèches directionnelles.
+const joystickIcon = `<svg viewBox="0 0 28 28" width="32" height="32" fill="none"><rect x="3" y="3" width="22" height="22" rx="5" fill="#2b2e34" stroke="#4a4f58"/><g fill="#8f8b83"><path d="M14 4.6 l2.3 3.1 h-4.6 z"/><path d="M14 23.4 l2.3 -3.1 h-4.6 z"/><path d="M4.6 14 l3.1 2.3 v-4.6 z"/><path d="M23.4 14 l-3.1 2.3 v-4.6 z"/></g><circle cx="14" cy="14" r="6" fill="#3a3f47" stroke="#8a8e94"/><circle cx="14" cy="14" r="2.6" fill="#d8dadf"/></svg>`;
+// Ruban 5 LED RGB adressables (type WS2815)
+const ws2815Icon = `<svg viewBox="0 0 40 16" width="38" height="15"><rect x="1" y="4" width="38" height="8" rx="2.5" fill="#15181c" stroke="#333"/>${[['#ff4d4d', 6], ['#4dff6a', 13], ['#4da6ff', 20], ['#ffd24d', 27], ['#ff4dd2', 34]].map(([c, x]) => `<circle cx="${x}" cy="8" r="2.7" fill="${c}"/>`).join('')}</svg>`;
+// Interrupteur (switch) à bascule : état verrouillé on/off.
+const switchIcon = `<svg viewBox="0 0 28 24" width="30" height="26" fill="none"><rect x="3" y="7" width="22" height="10" rx="5" fill="#2a6e3a" stroke="#1d4d28"/><circle cx="19" cy="12" r="6.5" fill="#d7d9dc" stroke="#8a8e94"/></svg>`;
 const TYPES = {
-  led: { label: 'LED', icon: '💡', size: [44, 70] },
-  button: { label: 'Bouton poussoir', icon: '🔘', size: [54, 70] },
-  pot: { label: 'Potentiomètre', icon: '🎚️', size: [70, 86] },
-  vl53: { label: 'VL53L5CX', desc: 'télémètre laser multizone (ToF)', icon: '📡', size: [130, 78], i2c: 0x29 },
-  lsm: { label: 'LSM6DSO', desc: 'centrale inertielle 6 axes (accéléro + gyro)', icon: '🧭', size: [110, 70], i2c: 0x6A },
-  mpu: { label: 'MPU-6050', desc: 'centrale inertielle 6 axes (accéléro + gyro)', icon: '🌀', size: [110, 70], i2c: 0x68 },
-  motor: { label: 'Hacheur + moteur', icon: '⚙️', size: [230, 118] },
-  rgb: { label: 'Bandeau 3 LED RGB', icon: '🌈', size: [232, 66] },
-  serial6: { label: 'Module série (USART6)', icon: '📨', size: [156, 78] },
-  spi595: { label: 'Afficheur 8 LED (SPI2 · 74HC595)', icon: '🔆', size: [196, 82] },
-  mcp4822: { label: 'DAC MCP4822 (SPI2)', icon: '〰️', size: [196, 86] },
+  led: { label: 'LED', fam: 'tor', icon: ledIcon, size: [44, 70] },
+  button: { label: 'Bouton poussoir', fam: 'tor', icon: '🔘', size: [54, 70] },
+  switch: { label: 'Interrupteur', fam: 'tor', icon: switchIcon, size: [60, 72] },
+  joystick: { label: 'Joystick numérique', fam: 'tor', desc: '4 directions = 4 entrées TOR (actives à 0, rappel interne ↑) ; manche déplaçable à la souris', icon: joystickIcon, size: [120, 128] },
+  pot: { label: 'Potentiomètre', fam: 'adc', icon: '🎚️', size: [70, 86] },
+  vl53: { label: 'VL53L5CX', fam: 'i2c', desc: 'télémètre laser multizone (ToF)', icon: vl53Icon, size: [130, 78], i2c: 0x29 },
+  lsm: { label: 'LSM6DSO', fam: 'i2c', desc: 'centrale inertielle 6 axes (accéléro + gyro)', icon: imuIcon('#c0392b'), size: [110, 70], i2c: 0x6A },
+  minimu9: { label: 'Pololu MinIMU-9 v5', fam: 'i2c', desc: 'centrale 9 axes : LSM6DS33 (accéléro+gyro, 0x6B) + LIS3MDL (magnéto, 0x1E)', icon: imuIcon('#2e8b57'), size: [132, 74], i2c: 0x6B, i2c2: 0x1E },
+  motor: { label: 'Hacheur + moteur', fam: 'pwm', icon: motorIcon, size: [230, 118] },
+  rgb: { label: 'Bandeau 3 LED RGB', fam: 'pwm', icon: rgbLedIcon, size: [232, 66] },
+  serial6: { label: 'Module série (USART6)', fam: 'uart', icon: uartIcon, size: [156, 78] },
+  dfplayer: { label: 'DFPlayer Mini (USART6)', fam: 'uart', desc: 'lecteur MP3 microSD piloté en série (trames 10 octets 0x7E…0xEF)', icon: dfplayerIcon, size: [176, 92] },
+  ws2815: { label: 'Ruban 5 LED RGB (SPI2 · WS2815)', fam: 'spi', desc: 'LED RGB adressables pilotées en SPI (encodage WS2812)', icon: ws2815Icon, size: [210, 72] },
+  mcp4822: { label: 'DAC MCP4822 (SPI2)', fam: 'spi', icon: dacIcon, size: [196, 86] },
 };
 // Composants branchés sur le bus SPI2 (un seul à la fois : un seul CS modélisé).
-const SPIDEV = ['spi595', 'mcp4822'];
-const SPI_CS = { spi595: 'D10', mcp4822: 'D8' };   // CS (logiciel, actif bas) par défaut de chaque périphérique SPI2
+const SPIDEV = ['ws2815', 'mcp4822'];
+const SPI_CS = { ws2815: 'D10', mcp4822: 'D8' };   // CS (logiciel, actif bas) par défaut de chaque périphérique SPI2
 const MODES = { serie: 'Hacheur série (1 quadrant)', hdir: 'Pont en H : PWM + sens', h2: 'Pont en H : 2 PWM (IN1, IN2)' };
-const RGBK = ['r1', 'g1', 'b1', 'r2', 'g2', 'b2', 'r3', 'g3', 'b3'];
 const motors = new Map();   // id du composant -> modèle DCMotor
 const firstMotor = () => { const c = comps.find((x) => x.type === 'motor'); return c ? motors.get(c.id) : null; };
 const MPINK = { serie: ['pwm'], hdir: ['pwm', 'dir'], h2: ['in1', 'in2'] };
@@ -431,14 +521,17 @@ function togglePinJumper(name) {
 function removeJumper(i) { jumpers.splice(i, 1); applyAll(); renderJumpers(); save(); }
 
 function newComp(type, opts = {}) {
-  const c = { id: nextId++, type, x: 720, y: 60 + (comps.length % 7) * 88, ...opts };
+  const c = { id: nextId++, type, x: 40 + (comps.length % 3) * 210, y: 495 + (Math.floor(comps.length / 3) % 2) * 100, ...opts };
   if (type === 'led') { c.pin ??= 'D9'; c.color ??= 'rouge'; }
   if (type === 'button') { c.pin ??= 'D2'; c.wire ??= 'gnd'; }
+  if (type === 'switch') { c.pin ??= 'D4'; c.wire ??= 'gnd'; c.on ??= false; }
   if (type === 'pot') { c.pin ??= 'A0'; c.volts ??= 1.65; }
   if (type === 'motor') Object.assign(c, { mode: 'hdir', pwm: 'D10', dir: 'D7', in1: 'D10', in2: 'D11', encA: 'D1', encB: 'D0', tachy: 'A1', cur: '', E: 12, Cr: 0, ppr: 48, ...opts });
-  if (type === 'rgb') Object.assign(c, { r1: 'D5', g1: 'D6', b1: 'D9', r2: 'D11', g2: 'D8', b2: 'A3', r3: 'A2', g3: 'A4', b3: 'A5', common: 'cathode', ...opts });
+  if (type === 'rgb') Object.assign(c, { pinR: 'D5', pinG: 'D6', pinB: 'D9', common: 'anode', ...opts });
   if (type === 'serial6') { c.period ??= 1000; c.msg ??= 'CAPTEUR=123'; c.send ??= true; }
-  if (type === 'spi595') { c._byte ??= 0; c.cs ??= SPI_CS.spi595; }
+  if (type === 'dfplayer') { c.vol ??= 20; c.track ??= 0; c.state ??= 'stop'; }
+  if (type === 'joystick') { c.pinUp ??= 'D2'; c.pinDown ??= 'D3'; c.pinLeft ??= 'D4'; c.pinRight ??= 'D5'; c.wire ??= 'gnd'; }
+  if (type === 'ws2815') { c._pix ??= [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]; c.cs ??= SPI_CS.ws2815; ws2815Reset(c); }
   if (type === 'mcp4822') { c._va ??= 0; c._vb ??= 0; c._phase = 0; c.cs ??= SPI_CS.mcp4822; }
   return c;
 }
@@ -455,20 +548,24 @@ function addComp(type, opts) {
 function removeComp(id) {
   const c = comps.find((x) => x.id === id);
   comps = comps.filter((x) => x.id !== id);
-  if (c) releaseComp(c);
+  if (c) { releaseComp(c); if (c._audio) c._audio.pause(); (c._files || []).forEach((f) => URL.revokeObjectURL(f.url)); }
   applyAll(); renderComps(); renderList(); save();
 }
 function releasePin(n) { const p = PIN[n]; if (p) { board.gpio[p.port].setExternal(p.bit, -1); board.gpio[p.port].analog[p.bit] = 0; } }
 function releaseComp(c) {
-  if (c.type === 'button' || c.type === 'pot') releasePin(c.pin);
+  if (c.type === 'button' || c.type === 'switch' || c.type === 'pot') releasePin(c.pin);
+  if (c.type === 'joystick') ['pinUp', 'pinDown', 'pinLeft', 'pinRight'].forEach((k) => releasePin(c[k]));
   if (c.type === 'motor') ['encA', 'encB', 'tachy', 'cur'].forEach((k) => releasePin(c[k]));
 }
 function applyAll() {
   // capteurs I2C
-  for (const t of ['vl53', 'lsm', 'mpu']) {
+  for (const t of ['vl53', 'lsm']) {
     const dev = board.sensors[t];
     if (comps.some((c) => c.type === t)) board.i2c1.attach(TYPES[t].i2c, dev); else board.i2c1.detach(TYPES[t].i2c);
   }
+  // Pololu MinIMU-9 v5 : deux puces sur I2C1 (LSM6DS33 @0x6B + LIS3MDL @0x1E)
+  if (comps.some((c) => c.type === 'minimu9')) { board.i2c1.attach(0x6B, board.sensors.minimuImu); board.i2c1.attach(0x1E, board.sensors.minimuMag); }
+  else { board.i2c1.detach(0x6B); board.i2c1.detach(0x1E); }
   // Périphériques SPI2 : chacun a son propre CS (logiciel, actif bas). Le transfert est
   // routé vers celui dont le CS est bas (dispatchSPI, lu en direct → un changement de CS
   // prend effet sans reconstruire). La boucle MISO↔MOSI par cavalier reste prioritaire.
@@ -478,7 +575,7 @@ function applyAll() {
   const csList = comps.filter((c) => SPIDEV.includes(c.type)).map((c) => c.cs);
   if (new Set(csList).size < csList.length) addWarn('Deux périphériques SPI2 partagent le même CS : donne-leur des CS différents dans l’onglet Composants.');
   board._uart6Echo = hasJumper(U6_TX, U6_RX);           // cavalier D1<->D0 : écho matériel TX->RX
-  for (const c of comps) applyComp(c);
+  for (const c of comps) { try { applyComp(c); } catch (e) { console.warn('applyComp ignoré pour', c.type, c.id, e); } }
   refreshScopeSources();                  // voies MCP4822 (VOUTA/VOUTB) dans le scope
   for (const id of [...motors.keys()]) if (!comps.some((c) => c.id === id)) motors.delete(id);
   board.extras = comps.filter((c) => c.type === 'motor').map((c) => motors.get(c.id));
@@ -495,6 +592,22 @@ function mcp4822Xfer(c, b) {
     c._xAt = board.time; c._phase = 0;
   } else { c._b0 = b & 0xFF; c._phase = 1; }
 }
+// --- Ruban WS2815 piloté en SPI ---------------------------------------------
+// Les LED adressables n'ont pas d'horloge : le firmware encode chaque bit WS sur 3 bits
+// SPI (0b100 = 0, 0b110 = 1), 24 bits GRB par LED, envoyés sur MOSI. Le décodeur
+// reconstruit les bits (milieu de chaque symbole de 3), 8 par couleur, 3 couleurs par
+// LED, et verrouille l'affichage sur le « reset » (≥ 8 bits à 0). Ordre GRB.
+function ws2815Reset(c) { c._bytes = []; c._acc = 0; c._accBits = 0; c._sym = 0; c._started = false; c._zero = 0; if (!c._pix) c._pix = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]; }
+function ws2815Latch(c) { const px = []; for (let i = 0; i < 5; i++) { const o = i * 3; px.push([c._bytes[o + 1] || 0, c._bytes[o] || 0, c._bytes[o + 2] || 0]); } c._pix = px; }  // GRB -> RGB
+function ws2815Bit(c, b) {
+  if (b) c._zero = 0; else c._zero++;
+  if (c._zero >= 8) { if (c._started) ws2815Latch(c); c._started = false; c._bytes = []; c._acc = 0; c._accBits = 0; c._sym = 0; return; }  // reset/latch
+  if (!c._started) { if (!b) return; c._started = true; c._sym = 0; }
+  if (c._sym === 1) { c._acc = ((c._acc << 1) | b) & 0xFF; if (++c._accBits === 8) { c._bytes.push(c._acc); c._acc = 0; c._accBits = 0; } }  // bit de données
+  c._sym = (c._sym + 1) % 3;
+}
+function ws2815Xfer(c, byte) { if (c._sym === undefined) ws2815Reset(c); for (let i = 7; i >= 0; i--) ws2815Bit(c, (byte >> i) & 1); }
+
 // CS actif (bas) : la broche est pilotée en sortie à l'état 0.
 function csLow(name) { const p = PIN[name]; if (!p) return false; const o = board.gpio[p.port].outputState(p.bit); return o.driven && !o.on; }
 // Route un octet SPI2 vers le périphérique sélectionné. Un seul périphérique : CS ignoré
@@ -505,42 +618,87 @@ function dispatchSPI(b) {
   if (!devs.length) return 0;
   const t = devs.length === 1 ? devs[0] : devs.find((c) => csLow(c.cs));
   if (!t) return 0;
-  if (t.type === 'spi595') { t._byte = b & 0xFF; t._xAt = board.time; return 0; }
+  if (t.type === 'ws2815') { ws2815Xfer(t, b); return 0; }
   mcp4822Xfer(t, b); return 0;
 }
 function applyComp(c) {
   if (c.type === 'motor') {
+    if (!MODES[c.mode]) c.mode = 'serie';            // mode périmé d'une ancienne sauvegarde → défaut sûr
     let m = motors.get(c.id);
     if (!m) { m = new DCMotor(board); motors.set(c.id, m); }
     Object.assign(m, { mode: c.mode, E: +c.E, Cr: +c.Cr, ppr: +c.ppr });
     m.pins = {};
-    for (const k of [...MPINK[c.mode], 'encA', 'encB', 'tachy', 'cur']) m.pins[k] = pinOf(c[k]);
+    for (const k of [...(MPINK[c.mode] || []), 'encA', 'encB', 'tachy', 'cur']) m.pins[k] = pinOf(c[k]);
     if (!m.pins.encA || !m.pins.encB) { m.pins.encA = m.pins.encB = null; }
     if (!board.extras.includes(m)) board.extras.push(m);
+    return;
+  }
+  if (c.type === 'joystick') {
+    const lvl = c.wire === 'gnd' ? 0 : 1;
+    for (const [st, pk] of [['up', 'pinUp'], ['down', 'pinDown'], ['left', 'pinLeft'], ['right', 'pinRight']]) {
+      const q = PIN[c[pk]]; if (!q) continue;
+      board.gpio[q.port].setExternal(q.bit, c[st] ? lvl : -1);
+    }
     return;
   }
   const p = PIN[c.pin]; if (!p) return;
   const g = board.gpio[p.port];
   if (c.type === 'button') g.setExternal(p.bit, c.pressed ? (c.wire === 'gnd' ? 0 : 1) : -1);
+  if (c.type === 'switch') g.setExternal(p.bit, c.on ? (c.wire === 'gnd' ? 0 : 1) : -1);
   if (c.type === 'pot') { g.analog[p.bit] = c.volts; g.setExternal(p.bit, c.volts > 1.65 ? 1 : 0); }
 }
+// Rotation d'un point local (lx,ly) autour du centre d'une boîte W×H, cohérente avec le
+// transform SVG rotate(rot, W/2, H/2) (angle horaire, y vers le bas).
+function rotPt(lx, ly, rot, W, H) {
+  const cx = W / 2, cy = H / 2, dx = lx - cx, dy = ly - cy;
+  switch (((rot % 360) + 360) % 360) {
+    case 90: return [cx - dy, cy + dx];
+    case 180: return [cx - dx, cy - dy];
+    case 270: return [cx + dy, cy - dx];
+    default: return [cx + dx, cy + dy];
+  }
+}
+// Rotation inverse d'un vecteur (delta écran → repère local du composant), pour que les
+// commandes du joystick suivent la rotation du composant.
+function invRotVec(vx, vy, rot) {
+  switch (((rot % 360) + 360) % 360) {
+    case 90: return [vy, -vx];
+    case 180: return [-vx, -vy];
+    case 270: return [-vy, vx];
+    default: return [vx, vy];
+  }
+}
+// Terminaux après rotation éventuelle du composant : on garde les mêmes broches cibles,
+// seules les positions des départs de fils sont recalculées (les fils se réorganisent).
 function compTerminals(c) {
+  const t = compTerminalsRaw(c);
+  if (!c.rot) return t;
+  const [W, H] = TYPES[c.type].size;
+  return t.map((q) => { const [rx, ry] = rotPt(q.x - c.x, q.y - c.y, c.rot, W, H); return { ...q, x: c.x + rx, y: c.y + ry }; });
+}
+function compTerminalsRaw(c) {
   const [W, H] = TYPES[c.type].size;
   if (c.type === 'motor') {
-    const ks = [...MPINK[c.mode], 'encA', 'encB', 'tachy', 'cur'].filter((k) => c[k]);
+    const ks = [...(MPINK[c.mode] || []), 'encA', 'encB', 'tachy', 'cur'].filter((k) => c[k]);
     const col = { pwm: '#ff6a3d', in1: '#ff6a3d', in2: '#e0a458', dir: '#e0a458', encA: '#7aa7ff', encB: '#5fd4d4', tachy: '#4cc38a', cur: '#d87ad8' };
-    return ks.map((k, i) => ({ x: c.x + 18 + i * ((W - 36) / Math.max(1, ks.length - 1)), y: c.y + H, to: c[k], col: col[k], l: MLAB[k] }));
+    const n = ks.length;   // broches réparties sur la LARGEUR DU BLOC VERT (x 0..108), pas sur tout le composant
+    return ks.map((k, i) => ({ x: c.x + (n === 1 ? 54 : 10 + i * (88 / (n - 1))), y: c.y + H, to: c[k], col: col[k], l: MLAB[k] }));
   }
-  if (c.type === 'rgb') return RGBK.filter((k) => c[k]).map((k) => ({ x: c.x + 16 + RGBK.indexOf(k) * 25, y: c.y + H, to: c[k], col: { r: '#ff4d4d', g: '#3ddc6a', b: '#4d8dff' }[k[0]], l: k.toUpperCase() }));
+  if (c.type === 'rgb') { const ks = [['pinR', 'R', '#ff4d4d'], ['pinG', 'G', '#3ddc6a'], ['pinB', 'B', '#4d8dff']]; return ks.map(([k, l, col], i) => ({ x: c.x + 42 + i * 75, y: c.y + H, to: c[k], col, l })); }   // alignées sur le centre de chaque LED
   if (TYPES[c.type].i2c) return [{ x: c.x + 40, y: c.y + TYPES[c.type].size[1], to: 'D14', col: '#3a8bff', l: 'SDA' }, { x: c.x + 64, y: c.y + TYPES[c.type].size[1], to: 'D15', col: '#e0a458', l: 'SCL' }];
   if (c.type === 'serial6') return [{ x: c.x + 50, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RXD←TX' }, { x: c.x + 106, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TXD→RX' }];
-  if (c.type === 'spi595' || c.type === 'mcp4822') return [{ x: c.x + 40, y: c.y + H, to: 'D13', col: '#e0a458', l: 'SCK' }, { x: c.x + 98, y: c.y + H, to: 'D11', col: '#3a8bff', l: 'SDI' }, { x: c.x + 156, y: c.y + H, to: c.cs || 'D10', col: '#d87ad8', l: 'CS' }];
+  if (c.type === 'dfplayer') return [{ x: c.x + 56, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RX←TX' }, { x: c.x + 120, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TX→RX' }];
+  if (c.type === 'joystick') { const ks = [['pinUp', '↑'], ['pinDown', '↓'], ['pinLeft', '←'], ['pinRight', '→']]; return ks.map(([k, l], i) => ({ x: c.x + 16 + i * ((W - 32) / 3), y: c.y + H, to: c[k], col: '#d87ad8', l })); }
+  if (c.type === 'ws2815' || c.type === 'mcp4822') return [{ x: c.x + 40, y: c.y + H, to: 'D13', col: '#e0a458', l: 'SCK' }, { x: c.x + 98, y: c.y + H, to: 'D11', col: '#3a8bff', l: c.type === 'ws2815' ? 'DIN' : 'SDI' }, { x: c.x + 156, y: c.y + H, to: c.cs || 'D10', col: '#d87ad8', l: 'CS' }];
+  if (c.type === 'led') return [{ x: c.x + W / 2 - 5, y: c.y + H, to: c.pin, col: '#ff6a3d' }];   // patte la plus longue (anode)
   const [w, h] = TYPES[c.type].size;
   return [{ x: c.x + w / 2, y: c.y + h, to: c.pin, col: c.type === 'led' ? '#ff6a3d' : c.type === 'pot' ? '#4cc38a' : '#d87ad8' }];
 }
 function compSVG(c) {
   const [w, h] = TYPES[c.type].size, sel = c.id === selId;
+  const rot = c.rot || 0;
   let body = '';
+  let overlay = '';   // textes placés en espace écran (hors groupe tourné) : restent empilés et lisibles
   const frame = `<rect x="-6" y="-6" width="${w + 12}" height="${h + 12}" rx="8" fill="none" stroke="${sel ? '#e0a458' : 'transparent'}" stroke-dasharray="4 3"/>`;
   if (c.type === 'led') {
     const col = LEDCOL[c.color] || '#ff3b30';
@@ -548,37 +706,63 @@ function compSVG(c) {
       <circle class="glow" cx="${w / 2}" cy="20" r="30" fill="url(#glow)" color="${col}" opacity="0"/>
       <path d="M${w / 2 - 12} 38 V18 a12 12 0 0 1 24 0 V38 Z" fill="${col}" opacity=".55" stroke="${col}"/>
       <rect x="${w / 2 - 15}" y="36" width="30" height="5" rx="2" fill="${col}" opacity=".7"/>
-      <text x="${w / 2 + 20}" y="${h - 4}" font-size="9" fill="#8f8b83">GND</text>`;
+      `;
   } else if (c.type === 'button') {
     body = `<rect x="4" y="6" width="${w - 8}" height="${w - 8}" rx="5" fill="#2b2e34" stroke="#4a4f58"/>
       <circle data-role="press" cx="${w / 2}" cy="${w / 2 + 2}" r="15" fill="${c.pressed ? '#9b1c1c' : '#d33'}" stroke="#7a1515" stroke-width="2" style="cursor:pointer"/>
-      <line x1="${w / 2}" y1="${w - 2}" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
-      <text x="${w / 2 + 6}" y="${h - 2}" font-size="9" fill="#8f8b83">${c.wire === 'gnd' ? '→ GND' : '→ 3V3'}</text>`;
+      <line x1="${w / 2}" y1="${w - 2}" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`;
+  } else if (c.type === 'switch') {
+    const on = !!c.on;
+    body = `<rect x="4" y="4" width="${w - 8}" height="34" rx="8" fill="#2b2e34" stroke="#4a4f58"/>
+      <g data-role="toggle" style="cursor:pointer"><rect x="12" y="12" width="${w - 24}" height="18" rx="9" fill="${on ? '#2e8b57' : '#555a62'}" stroke="#20242a"/>
+      <circle cx="${on ? w - 21 : 21}" cy="21" r="10" fill="#e9e5dc" stroke="#8a8e94"/></g>
+      <line x1="${w / 2}" y1="54" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`;
   } else if (c.type === 'pot') {
     const ang = -135 + c.volts / 3.3 * 270;
     body = `<rect x="5" y="2" width="${w - 10}" height="${w - 10}" rx="8" fill="#2257a8" stroke="#163d78"/>
       <g data-role="knob" style="cursor:ns-resize" transform="rotate(${ang} ${w / 2} ${w / 2 - 3})"><circle cx="${w / 2}" cy="${w / 2 - 3}" r="20" fill="#d8dadf" stroke="#7c8089"/><rect x="${w / 2 - 2}" y="${w / 2 - 21}" width="4" height="14" rx="2" fill="#333"/></g>
       <line x1="${w / 2}" y1="${w - 8}" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
-      <text x="${w / 2 + 6}" y="${h - 2}" font-size="10" fill="#e9e5dc">${fmt(c.volts, 2)} V</text>`;
+      `;
   } else if (c.type === 'motor') {
-    const t = compTerminals(c);
-    body = `<rect x="0" y="0" width="108" height="78" rx="6" fill="#1f5c3a" stroke="#0d0d10"/>
-      ${[0, 1, 2, 3, 4, 5].map((i) => `<rect x="${10 + i * 8}" y="8" width="5" height="34" fill="#2a2d33"/>`).join('')}<rect x="8" y="40" width="52" height="8" fill="#3a3e46"/>
-      <rect x="66" y="12" width="32" height="22" rx="2" fill="#111"/><text x="82" y="27" text-anchor="middle" font-size="8" fill="#bbb">L298</text>
-      <text x="54" y="64" text-anchor="middle" font-size="11" font-weight="600" fill="#fff">Hacheur ${c.mode === 'serie' ? 'série' : 'pont H'}</text>
-      <text x="54" y="75" text-anchor="middle" font-size="9" fill="#cfe9d8">E = ${fmt(+c.E, 1)} V</text>
+    const t = compTerminalsRaw(c);                 // positions BRUTES : la rotation du groupe écarte les broches
+    const vert = rot % 180 !== 0;
+    body = `<rect x="-3" y="-4" width="240" height="87" rx="12" fill="none" stroke="#8a9790" stroke-width="1.5" opacity=".75"/>
+      <rect x="0" y="0" width="108" height="78" rx="6" fill="#1f5c3a" stroke="#0d0d10"/>
+      ${[0, 1, 2, 3, 4].map((i) => `<rect x="${20 + i * 7}" y="27" width="4" height="22" fill="#2a2d33"/>`).join('')}<rect x="18" y="47" width="36" height="6" fill="#3a3e46"/>
+      <rect x="64" y="29" width="26" height="18" rx="2" fill="#111"/>
       <path d="M108 30 H126" stroke="#c33" stroke-width="2"/><path d="M108 44 H126" stroke="#222" stroke-width="2"/>
       <rect x="126" y="14" width="76" height="50" rx="8" fill="#9aa0a8" stroke="#555"/><rect x="126" y="14" width="10" height="50" rx="3" fill="#7d838b"/>
       <rect x="202" y="35" width="10" height="8" fill="#c9ccd1"/>
       <g class="rotor" transform="rotate(0 220 39)"><circle cx="220" cy="39" r="13" fill="#e8e3d6" stroke="#666"/><rect x="218" y="26" width="4" height="13" fill="#c33"/></g>
-      <text class="minfo" x="126" y="82" font-size="10.5" fill="#e9e5dc">0 tr/min</text><text class="minfo2" x="126" y="96" font-size="9.5" fill="#a9a59c"></text>
-      ${t.map((q) => `<line x1="${q.x - c.x}" y1="${h - 12}" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${q.x - c.x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`).join('')}`;
+      ${t.map((q, i) => { const lx = q.x - c.x, n = t.length, end = n > 1 ? (i === 0 ? -8 : i === n - 1 ? 8 : 0) : 0; return `<line x1="${lx}" y1="${h - 12}" x2="${lx}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>` + (vert
+        ? `<text x="${lx - 9}" y="112" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`        // 90° : au-dessus du fil (au plus proche) ; 270° : en-dessous
+        : `<text x="${lx + end}" y="97" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`); }).join('')}`;   // horizontal : extrémités écartées, descendues pour ne pas toucher les broches
+    // Textes placés par rapport aux bords RÉELS des rectangles tournés (espace écran) : « Hacheur » en haut du vert,
+    // « E » en bas dans le vert, vitesse + tension/courant dans le gris, « L298 » centré dans le rectangle noir.
+    const cX = (x0, y0, x1, y1) => rotPt((x0 + x1) / 2, (y0 + y1) / 2, rot, w, h)[0];
+    const edgeY = (x0, y0, x1, y1, top) => { const ys = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map((p) => rotPt(p[0], p[1], rot, w, h)[1]); return top ? Math.min(...ys) : Math.max(...ys); };
+    const gX = cX(3, 3, 105, 75), gTop = edgeY(3, 3, 105, 75, true), gBot = edgeY(3, 3, 105, 75, false);
+    const sX = cX(136, 16, 202, 62), sTop = edgeY(136, 16, 202, 62, true);
+    const bX = rotPt(77, 38, rot, w, h);
+    overlay = `<text x="${bX[0]}" y="${bX[1]}" text-anchor="middle" dominant-baseline="central" font-size="8" fill="#bbb">L298</text>
+      <text x="${gX}" y="${gTop + (vert ? 11 : 13)}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">Hacheur ${c.mode === 'serie' ? 'série' : 'pont H'}</text>
+      <text x="${gX}" y="${gBot - (vert ? 4 : 6)}" text-anchor="middle" font-size="9" fill="#cfe9d8">E = ${fmt(+c.E, 1)} V</text>
+      <text class="minfo" x="${sX}" y="${sTop + 15}" text-anchor="middle" font-size="10" font-weight="600" fill="#16181c">0 tr/min</text>
+      ${vert
+        ? `<text class="minfo2" x="${sX}" y="${sTop + 30}" text-anchor="middle" font-size="9" fill="#2a2d33"></text><text class="minfo3" x="${sX}" y="${sTop + 44}" text-anchor="middle" font-size="9" fill="#2a2d33"></text>`
+        : `<text class="minfo2" x="${sX}" y="${sTop + 29}" text-anchor="middle" font-size="8.5" fill="#2a2d33"></text>`}`;
   } else if (c.type === 'rgb') {
     body = `<rect x="0" y="6" width="${w}" height="40" rx="5" fill="#15171a" stroke="#3a3e46"/>
-      ${[0, 1, 2].map((i) => `<circle class="rgbglow" data-i="${i}" cx="${42 + i * 75}" cy="26" r="34" fill="url(#glow)" color="#fff" opacity="0"/>
-        <rect x="${28 + i * 75}" y="12" width="28" height="28" rx="3" fill="#f2f0ea"/><circle class="rgbled" data-i="${i}" cx="${42 + i * 75}" cy="26" r="9" fill="#333"/>`).join('')}
-      <text x="${w - 4}" y="60" text-anchor="end" font-size="9" fill="#8f8b83">${c.common === 'anode' ? 'anode commune (3V3)' : 'cathode commune (GND)'}</text>
-      ${RGBK.map((k, i) => `<line x1="${16 + i * 25}" y1="46" x2="${16 + i * 25}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${16 + i * 25}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${k.toUpperCase()}</text>`).join('')}`;
+      ${(() => { const lsy = 10; return [0, 1, 2].map((i) => `<circle class="rgbglow" data-i="${i}" cx="${42 + i * 75}" cy="${24 + lsy}" r="32" fill="url(#glow)" color="#fff" opacity="0"/>
+        <rect x="${28 + i * 75}" y="${12 + lsy}" width="28" height="24" rx="3" fill="#f2f0ea"/><circle class="rgbled" data-i="${i}" cx="${42 + i * 75}" cy="${24 + lsy}" r="8.5" fill="#333"/><text x="${42 + i * 75}" y="${10 + lsy + (rot === 0 ? -4 : rot === 180 ? -8 : rot === 90 || rot === 270 ? -3 : 0)}" text-anchor="middle" font-size="7.5" fill="#8f8b83">L${i + 1}</text>`).join(''); })()}
+      ${(() => { const [ldx, ldy] = rot === 0 ? [6, -20] : rot === 180 ? [-6, -20] : [0, 0]; return [['R', '#ff4d4d'], ['G', '#3ddc6a'], ['B', '#4d8dff']].map(([l, col], i) => { const x = 42 + i * 75; return `<line x1="${x}" y1="${rot === 0 ? 56 : 46}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x + ldx}" y="${h + 12 + ldy}" text-anchor="middle" font-size="10" font-weight="700" fill="${col}">${l}</text>`; }).join(''); })()}`;
+    // « actif à 0/1 » placé par rapport au bord réel du rectangle (espace écran) : en haut à 0°, en bas sinon
+    const cX = (x0, y0, x1, y1) => rotPt((x0 + x1) / 2, (y0 + y1) / 2, rot, w, h)[0];
+    const edgeY = (x0, y0, x1, y1, top) => { const ys = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map((p) => rotPt(p[0], p[1], rot, w, h)[1]); return top ? Math.min(...ys) : Math.max(...ys); };
+    // 0° : au-dessus du rectangle ; 180° : en-dessous ; 90°/270° : en bas À L'INTÉRIEUR du rectangle
+    const ax = cX(3, 7, w - 3, 45);
+    const ay = rot === 0 ? edgeY(3, 7, w - 3, 45, true) - 5 : rot === 180 ? edgeY(3, 7, w - 3, 45, false) + 12 : edgeY(3, 7, w - 3, 45, false) - 14;
+    overlay = `<text x="${ax}" y="${ay}" text-anchor="middle" font-size="8.5" fill="#8f8b83">${c.common === 'anode' ? 'actif à 0' : 'actif à 1'}</text>`;
   } else if (c.type === 'serial6') {
     const rx = esc((c._rxline || '').slice(-18));
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#143a52" stroke="#0d0d10"/>
@@ -589,11 +773,37 @@ function compSVG(c) {
       <text class="s6rxt" x="8" y="52" font-size="9" fill="#e9e5dc" font-family="monospace">${rx}</text>
       <line x1="50" y1="${h - 14}" x2="50" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="106" y1="${h - 14}" x2="106" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
       <text x="50" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D1</text><text x="106" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D0</text>`;
-  } else if (c.type === 'spi595') {
-    body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#3a2f12" stroke="#0d0d10"/>
-      <text x="8" y="16" font-size="10" font-weight="600" fill="#fff">74HC595 · 8 LED</text>
-      ${[7, 6, 5, 4, 3, 2, 1, 0].map((b, k) => `<circle class="s595" data-b="${b}" cx="${20 + k * 22}" cy="40" r="7" fill="#333" stroke="#111"/><text x="${20 + k * 22}" y="58" text-anchor="middle" font-size="7" fill="#8f8b83">${b}</text>`).join('')}
-      ${[['40', 'SCK'], ['98', 'MOSI'], ['156', 'CS·' + (c.cs || 'D10')]].map(([x, l]) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${l}</text>`).join('')}`;
+  } else if (c.type === 'dfplayer') {
+    const playing = c.state === 'play';
+    const icon = playing ? '▶' : c.state === 'pause' ? '⏸' : '⏹';
+    const lbl = playing ? 'Lecture' : c.state === 'pause' ? 'Pause' : 'Arrêt';
+    body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#123a5c" stroke="#0d0d10"/>
+      <text x="8" y="16" font-size="11" font-weight="600" fill="#fff">DFPlayer Mini</text>
+      <rect x="8" y="24" width="30" height="42" rx="2" fill="#0c0c0e" stroke="#2a4a66"/><text x="23" y="44" text-anchor="middle" font-size="7" fill="#6a89a8">microSD</text><text x="23" y="58" text-anchor="middle" font-size="8" font-weight="700" fill="${(c._files && c._files.length) ? '#6fdc9b' : '#5a6b78'}">${(c._files && c._files.length) || 0} ♪</text>
+      <circle class="dfspk" cx="${w - 32}" cy="44" r="18" fill="#2a2d33" stroke="#7a8794" stroke-width="1.5"/><circle cx="${w - 32}" cy="44" r="6" fill="#15171a"/>
+      <text x="48" y="34" font-size="10" fill="#cfe3f4">Piste <tspan class="dftrk" font-weight="700" fill="#fff">${c.track || '--'}</tspan></text>
+      <text x="48" y="50" font-size="10" fill="#cfe3f4">Vol <tspan class="dfvol" font-weight="700" fill="#fff">${c.vol ?? '--'}</tspan>/30</text>
+      <text class="dfstate" x="48" y="66" font-size="10.5" font-weight="700" fill="${playing ? '#6fdc9b' : '#e0a458'}">${icon} ${lbl}</text>
+      <line x1="56" y1="${h - 14}" x2="56" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="120" y1="${h - 14}" x2="120" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
+      <text x="56" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D1</text><text x="120" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D0</text>`;
+  } else if (c.type === 'joystick') {
+    const col = (on) => on ? '#e0a458' : '#3a3f47';
+    const tri = { up: '49,28 71,28 60,14', down: '49,80 71,80 60,94', left: '28,43 28,65 14,54', right: '92,43 92,65 106,54' };
+    const arr = (dr) => `<polygon data-role="j-${dr}" points="${tri[dr]}" fill="${col(c[dr])}" stroke="#20242a" style="cursor:pointer"/>`;
+    const kx = 60 + (c._kx || 0), ky = 54 + (c._ky || 0);
+    const t = compTerminalsRaw(c);                 // positions BRUTES : la rotation du groupe écarte les broches
+    body = `<rect x="6" y="6" width="${w - 12}" height="96" rx="12" fill="#2b2e34" stroke="#4a4f58"/>
+      ${arr('up')}${arr('down')}${arr('left')}${arr('right')}
+      <circle cx="60" cy="54" r="22" fill="none" stroke="#44474f" stroke-dasharray="3 3"/>
+      <circle data-role="j-stick" cx="${kx}" cy="${ky}" r="16" fill="#4a4f58" stroke="#8a8e94" stroke-width="2" style="cursor:grab"/>
+      <circle cx="${kx}" cy="${ky}" r="6.5" fill="#d8dadf" style="pointer-events:none"/>
+      ${(() => { const [adx, ady] = rot === 0 ? [6, -20] : rot === 180 ? [-6, -20] : [0, 0]; return t.map((q) => `<line x1="${q.x - c.x}" y1="102" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${q.x - c.x + adx}" y="${h + 11 + ady}" text-anchor="middle" font-size="10" fill="#8f8b83">${q.l}</text>`).join(''); })()}`;
+  } else if (c.type === 'ws2815') {
+    const px = c._pix || [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#15181c" stroke="#0d0d10"/>
+      <text x="8" y="16" font-size="10" font-weight="600" fill="#fff">Ruban WS2815 · 5 LED RGB</text>
+      ${px.map((p, k) => { const cx = 28 + k * 38; return `<rect x="${cx - 15}" y="26" width="30" height="24" rx="4" fill="#0a0c0e" stroke="#2a2f37"/><circle class="wsled" data-i="${k}" cx="${cx}" cy="38" r="8.5" fill="rgb(${p[0]},${p[1]},${p[2]})" stroke="#000"/><text x="${cx}" y="60" text-anchor="middle" font-size="7" fill="#8f8b83">${k}</text>`; }).join('')}
+      ${[['40', 'SCK'], ['98', 'DIN'], ['156', 'CS·' + (c.cs || 'D10')]].map(([x, l]) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${l}</text>`).join('')}`;
   } else if (c.type === 'mcp4822') {
     const bar = (v) => Math.round(Math.max(0, Math.min(1, v / 4.096)) * 120);
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#143a2e" stroke="#0d0d10"/>
@@ -607,7 +817,7 @@ function compSVG(c) {
       ${[['33', 'A'], ['53', 'B']].map(([y, l]) => `<line x1="${w}" y1="${y}" x2="${w + 12}" y2="${y}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${w + 12}" cy="${y}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${w + 12}" y="${+y - 7}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`).join('')}
       ${[['40', 'SCK'], ['98', 'SDI'], ['156', 'CS·' + (c.cs || 'D8')]].map(([x, l]) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${l}</text>`).join('')}`;
   } else {
-    const col = c.type === 'vl53' ? '#5b2b82' : c.type === 'lsm' ? '#1b4f8f' : '#1b5e4a';
+    const col = c.type === 'vl53' ? '#5b2b82' : c.type === 'lsm' ? '#1b4f8f' : c.type === 'minimu9' ? '#7a3b1b' : '#1b5e4a';
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="${col}" stroke="#0d0d10"/>
       ${c.type === 'vl53' ? `<rect x="${w / 2 - 14}" y="14" width="28" height="18" rx="3" fill="#111"/><circle cx="${w / 2 - 6}" cy="23" r="4" fill="#3a2a55"/><circle cx="${w / 2 + 6}" cy="23" r="4" fill="#552a2a"/>` : `<rect x="${w / 2 - 11}" y="14" width="22" height="22" rx="2" fill="#111"/>`}
       <text x="${w / 2}" y="${h - 22}" text-anchor="middle" font-size="12" font-weight="600" fill="#fff">${TYPES[c.type].label}</text>
@@ -615,20 +825,71 @@ function compSVG(c) {
       <line x1="40" y1="${h - 14}" x2="40" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="64" y1="${h - 14}" x2="64" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
       <text x="34" y="${h + 12}" font-size="9" fill="#8f8b83">SDA</text><text x="58" y="${h + 12}" font-size="9" fill="#8f8b83">SCL</text>`;
   }
-  const lab = TYPES[c.type].i2c ? `0x${TYPES[c.type].i2c.toString(16)}` : c.type === 'motor' ? MODES[c.mode] : c.type === 'rgb' ? TYPES.rgb.label : c.type === 'serial6' ? 'USART6 · D0/D1' : (c.type === 'spi595' || c.type === 'mcp4822') ? 'SPI2 · D11/D13' : c.pin;
-  return `<g class="comp" data-id="${c.id}" transform="translate(${c.x} ${c.y})" style="cursor:grab">${frame}${body}<text x="${w / 2}" y="-10" text-anchor="middle" font-size="11" fill="#cfcac0">${esc(lab)}</text></g>`;
+  // Étiquette de liaison des composants simples : placée en espace écran, centrée sous la broche,
+  // pour rester lisible et ne pas chevaucher le corps quelle que soit la rotation.
+  if (['led', 'button', 'switch', 'pot'].includes(c.type)) {
+    const txt = c.type === 'led' ? 'GND' : c.type === 'pot' ? `${fmt(c.volts, 2)} V` : (c.wire === 'gnd' ? '→ GND' : '→ 3V3');
+    if (c.type === 'led') {
+      // « GND » placé par rapport au milieu de la petite patte (anode = patte longue reçoit le fil) :
+      // à 270° juste au-dessus, à 90° juste en-dessous, remonté à 0°, descendu et à gauche à 180°.
+      const r = rotPt(w / 2 + 5, h / 2 + 15, rot, w, h);
+      const off = { 0: [3, 0, 'start'], 90: [0, 10, 'middle'], 180: [-13, 8, 'end'], 270: [6, -4, 'middle'] }[rot] || [3, 0, 'start'];
+      overlay = `<text x="${r[0] + off[0]}" y="${r[1] + off[1]}" text-anchor="${off[2]}" dominant-baseline="middle" font-size="9" fill="#8f8b83">GND</text>`;
+    } else {
+      // Le fil part verticalement (en écran) depuis le x du terminal : on décale l'étiquette du
+      // côté opposé au corps (centre→terminal) pour qu'elle ne croise ni le fil ni le corps.
+      const tp = rotPt(w / 2, h, rot, w, h);
+      const sgn = Math.sign(tp[0] - w / 2) || -1;
+      // → GND / → 3V3
+      let gnd;
+      if ((c.type === 'button' || c.type === 'switch') && (rot === 0 || rot === 180)) {
+        gnd = `<text x="${tp[0] + 5}" y="${tp[1] + (rot === 0 ? -3 : 3)}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="#8f8b83">${txt}</text>`;   // juste à droite de la patte
+      } else if (c.type === 'switch' && rot === 270) {
+        gnd = `<text x="${tp[0]}" y="${tp[1] - 11}" text-anchor="middle" dominant-baseline="middle" font-size="9" fill="#8f8b83">${txt}</text>`;   // juste au-dessus du fil
+      } else {
+        gnd = `<text x="${tp[0] + sgn * 15}" y="${tp[1]}" text-anchor="${sgn > 0 ? 'start' : 'end'}" dominant-baseline="middle" font-size="9" fill="${c.type === 'pot' ? '#e9e5dc' : '#8f8b83'}">${txt}</text>`;
+      }
+      // ON/OFF de l'interrupteur : à 0° sous le bouton ; à 90/180/270 sous la patte
+      let oo = '';
+      if (c.type === 'switch') {
+        const on = !!c.on, oc = on ? '#6fdc9b' : '#8f8b83', lbl = on ? 'ON' : 'OFF';
+        oo = rot === 0
+          ? `<text x="${w / 2}" y="50" text-anchor="middle" font-size="9" fill="${oc}">${lbl}</text>`
+          : `<text x="${tp[0] + 4}" y="${tp[1] + 13}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="${oc}">${lbl}</text>`;   // sous la patte, juste à droite du fil
+      }
+      overlay = gnd + oo;
+    }
+  }
+  const lab = TYPES[c.type].i2c ? (TYPES[c.type].i2c2 ? `0x${TYPES[c.type].i2c.toString(16)} · 0x${TYPES[c.type].i2c2.toString(16)}` : `0x${TYPES[c.type].i2c.toString(16)}`) : c.type === 'motor' ? 'Moteur CC + Hacheur' : c.type === 'rgb' ? `R ${c.pinR} · G ${c.pinG} · B ${c.pinB}` : c.type === 'serial6' ? 'USART6 · D0/D1' : c.type === 'dfplayer' ? 'USART6 · D1→RX' : c.type === 'joystick' ? `${c.pinUp}/${c.pinDown}/${c.pinLeft}/${c.pinRight}` : (c.type === 'ws2815' || c.type === 'mcp4822') ? 'SPI2 · D11/D13' : c.pin;
+  const rotg = rot ? ` transform="rotate(${rot} ${w / 2} ${h / 2})"` : '';
+  const labY = (rot % 180 ? (h - w) / 2 : 0) - 10;   // au-dessus de la boîte après rotation
+  // Garde chaque texte du composant horizontal malgré la rotation : on le contre-tourne de
+  // -rot autour de son propre ancrage (x,y), de sorte que rotation parente + contre-rotation
+  // s'annulent pour les glyphes tout en gardant le texte à sa place sur le composant.
+  const upright = (svg) => rot ? svg.replace(/<text\b([^>]*)>/g, (m, a) => {
+    const gx = /\bx="(-?[\d.]+)"/.exec(a), gy = /\by="(-?[\d.]+)"/.exec(a);
+    return `<text${a} transform="rotate(${-rot} ${gx ? gx[1] : 0} ${gy ? gy[1] : 0})">`;
+  }) : svg;
+  return `<g class="comp" data-id="${c.id}" transform="translate(${c.x} ${c.y})" style="cursor:grab"><g${rotg}>${upright(frame)}${upright(body)}</g>${overlay}<text x="${w / 2}" y="${labY - (c.type === 'rgb' && rot === 180 ? 5 : 0)}" text-anchor="middle" font-size="11" fill="#cfcac0">${esc(lab)}</text></g>`;
 }
 function renderWires() {
-  // fils orthogonaux arrondis : par la travée entre la carte et le connecteur (rangée D)
-  // ou par le bas du connecteur (rangée A)
+  // Fils orthogonaux arrondis vers le connecteur vertical de droite : horizontale depuis le
+  // composant jusqu'à un couloir vertical situé à gauche de la colonne de plots, puis montée
+  // dans ce couloir, puis horizontale jusqu'au plot.
   let k = 0;
   $('wires').innerHTML = comps.flatMap((c) => compTerminals(c).map((t) => {
-    const p = pinPos(t.to), top = t.to[0] === 'D', i = k++ % 6;
-    const lane = top ? 466 + i * 3.5 : 684 + i * 2.5;
-    const r = 10, sx = Math.sign(p.x - t.x) || 1, sy1 = Math.sign(lane - t.y) || 1, sy2 = Math.sign(p.y - lane) || 1;
-    const d = Math.abs(p.x - t.x) < 2 * r
-      ? `M${t.x} ${t.y} V${p.y}`
-      : `M${t.x} ${t.y} V${lane - sy1 * r} Q${t.x} ${lane} ${t.x + sx * r} ${lane} H${p.x - sx * r} Q${p.x} ${lane} ${p.x} ${lane + sy2 * r} V${p.y}`;
+    const p = pinPos(t.to), i = k++ % 6, r = 8;
+    // Le fil sort d'abord de la boîte englobante du composant (vers le bas, ou le haut à 180°)
+    // par une amorce verticale, puis file à l'horizontale : il ne traverse jamais le corps.
+    const [CW, CH] = TYPES[c.type].size, rr = (c.rot || 0) % 360;
+    const box = rr % 180 === 0 ? [0, CH] : [(CH - CW) / 2, (CH + CW) / 2];
+    const ey = rr === 180 ? c.y + box[0] - 6 : c.y + box[1] + 6;   // juste hors de la boîte, côté broches
+    const cx = p.x - 24 - i * 3;   // couloir vertical à gauche du plot visé
+    const sx1 = Math.sign(cx - t.x) || 1, sy = Math.sign(p.y - ey) || 1, sx2 = Math.sign(p.x - cx) || 1;
+    const lead = `M${t.x} ${t.y} V${ey} `;
+    const d = lead + ((Math.abs(cx - t.x) < 2 * r || Math.abs(p.y - ey) < 2 * r)
+      ? `H${cx} V${p.y} H${p.x}`
+      : `H${cx - sx1 * r} Q${cx} ${ey} ${cx} ${ey + sy * r} V${p.y - sy * r} Q${cx} ${p.y} ${cx + sx2 * r} ${p.y} H${p.x}`);
     return `<path d="${d}" fill="none" stroke="#0b0c0e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity=".6"/><path d="${d}" fill="none" stroke="${t.col}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${p.x}" cy="${p.y}" r="4" fill="${t.col}"/>`;
   })).join('');
 }
@@ -641,8 +902,8 @@ function renderJumpers() {
   // rangées, y ≈ 575). L'enveloppe convexe garde le tracé dans la fenêtre du connecteur.
   const paths = jumpers.map((j, i) => {
     const a = pinPos(j.a), b = pinPos(j.b);
-    const my = HDR.y + 83 + (i % 5) * 7;        // ~569..597, entre la rangée D (532) et A (618)
-    const d = `M${a.x} ${a.y} C ${a.x} ${my} ${b.x} ${my} ${b.x} ${b.y}`;
+    const mx = Math.min(a.x, b.x) - 42 - (i % 5) * 9;   // bombe vers la gauche (côté carte)
+    const d = `M${a.x} ${a.y} C ${mx} ${a.y} ${mx} ${b.y} ${b.x} ${b.y}`;
     return `<g class="jumper" data-jumper="${i}" style="cursor:pointer">
       <path d="${d}" fill="none" stroke="#0b0c0e" stroke-width="7" stroke-linecap="round" opacity=".55"/>
       <path d="${d}" fill="none" stroke="#c678dd" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="1 7"/>
@@ -654,19 +915,23 @@ function renderJumpers() {
 
 // déplacement, appui, bouton rotatif
 let drag = null;
-function svgPoint(e) { const r = svg.getBoundingClientRect(); return { x: (e.clientX - r.left) * 1100 / r.width, y: (e.clientY - r.top) * 700 / r.height }; }
+function svgPoint(e) { const r = svg.getBoundingClientRect(); return { x: (e.clientX - r.left) * 1100 / r.width, y: (e.clientY - r.top) * benchH / r.height }; }
 svg.addEventListener('pointerdown', (e) => {
   const g = e.target.closest('.comp');
   if (e.target.closest('#btn-user')) { board.gpio[8].setExternal(11, 1); svg.setPointerCapture(e.pointerId); drag = { user: true }; return; }
   if (e.target.closest('#btn-reset')) { resetBoard(); return; }
+  if (e.target.closest('#btn-stlink')) { $('benchwrap').classList.toggle('monhidden'); fitBench(); placeLCD(); return; }
   const jEl = e.target.closest('.jumper'); if (jEl) { removeJumper(+jEl.dataset.jumper); return; }
   const pinEl = e.target.closest('.pin'); if (pinEl) { togglePinJumper(pinEl.dataset.pin); return; }
   if (!g) return;
   const c = comps.find((x) => x.id === +g.dataset.id); if (!c) return;
-  const role = e.target.dataset.role, pt = svgPoint(e);
+  const role = (e.target.closest('[data-role]') || e.target).dataset.role, pt = svgPoint(e);
   svg.setPointerCapture(e.pointerId);
+  if (role === 'toggle') { c.on = !c.on; applyComp(c); renderComps(); save(); return; }
   if (role === 'press') { c.pressed = true; applyComp(c); renderComps(); drag = { press: c }; return; }
   if (role === 'knob') { drag = { knob: c, y: pt.y, v: c.volts }; return; }
+  if (role === 'j-stick') { drag = { jstick: c }; return; }                                   // manche déplaçable
+  if (role && role.startsWith('j-')) { const dir = role.slice(2); c[dir] = true; applyComp(c); renderComps(); drag = { jdir: c, dir }; return; }
   if (selId !== c.id) { selId = c.id; renderComps(); renderList(); }
   drag = { c, dx: pt.x - c.x, dy: pt.y - c.y };
 });
@@ -674,21 +939,53 @@ svg.addEventListener('pointermove', (e) => {
   if (!drag) return;
   const pt = svgPoint(e);
   if (drag.knob) { drag.knob.volts = Math.max(0, Math.min(3.3, drag.v + (drag.y - pt.y) / 80)); applyComp(drag.knob); renderComps(); syncList(drag.knob); return; }
-  if (drag.c) { drag.c.x = Math.max(0, Math.min(1100 - 60, pt.x - drag.dx)); drag.c.y = Math.max(10, Math.min(700 - 80, pt.y - drag.dy)); renderComps(); }
+  if (drag.jstick) {
+    const c = drag.jstick, R = 26, T = 9;
+    const [W, H] = TYPES[c.type].size;
+    const [scx, scy] = rotPt(60, 54, c.rot || 0, W, H);                 // centre du manche à l'écran
+    let [dx, dy] = invRotVec(pt.x - (c.x + scx), pt.y - (c.y + scy), c.rot || 0);  // delta en repère local
+    const r = Math.hypot(dx, dy);
+    if (r > R) { dx = dx * R / r; dy = dy * R / r; }
+    c._kx = dx; c._ky = dy;
+    c.up = dy < -T; c.down = dy > T; c.left = dx < -T; c.right = dx > T;
+    applyComp(c); renderComps(); return;
+  }
+  if (drag.c) { drag.c.x = Math.max(0, Math.min(1100 - 60, pt.x - drag.dx)); drag.c.y = Math.max(10, Math.min(benchH - 80, pt.y - drag.dy)); renderComps(); }
 });
 function endDrag() {
   if (!drag) return;
   if (drag.user) board.gpio[8].setExternal(11, 0);
   if (drag.press) { drag.press.pressed = false; applyComp(drag.press); renderComps(); }
+  if (drag.jdir) { drag.jdir[drag.dir] = false; applyComp(drag.jdir); renderComps(); }
+  if (drag.jstick) { const c = drag.jstick; c._kx = 0; c._ky = 0; c.up = c.down = c.left = c.right = false; applyComp(c); renderComps(); }
   if (drag.c || drag.knob) save();
   drag = null;
 }
 svg.addEventListener('pointerup', endDrag); svg.addEventListener('pointercancel', endDrag);
+// Touche « r » : rotation de 90° du composant sélectionné (les connexions sont conservées et
+// se réorganisent automatiquement, car les fils sont retracés d'après compTerminals).
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'r' && e.key !== 'R') return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  const c = comps.find((x) => x.id === selId);
+  if (!c) return;
+  e.preventDefault();
+  c.rot = ((c.rot || 0) + 90) % 360;
+  renderComps(); save();
+});
 
 // liste et réglages
 const PINOPT = (sel, list) => list.map((n) => `<option ${n === sel ? 'selected' : ''} value="${n}">${n} · ${PIN[n].stm}${PIN[n].fn ? ' · ' + PIN[n].fn : ''}</option>`).join('');
 const DIG = ARD.map((a) => a[0]);
-$('addbar').innerHTML = Object.entries(TYPES).map(([k, t]) => { const h = t.desc ? `${t.label} — ${t.desc}` : t.label; return `<button class="addbtn" data-add="${k}" title="${h}" aria-label="Ajouter : ${h}">${t.icon || '▪'}</button>`; }).join('');
+const FAM_ROWS = [[['tor', 'E/S T.O.R.'], ['adc', 'ADC'], ['pwm', 'PWM']], [['i2c', 'I2C'], ['spi', 'SPI'], ['uart', 'UART']]];
+const famGroup = ([f, lab]) => {
+  const items = Object.entries(TYPES).filter(([, t]) => t.fam === f);
+  if (!items.length) return '';
+  const btns = items.map(([k, t]) => { const h = t.desc ? `${t.label} — ${t.desc}` : t.label; return `<button class="addbtn" data-add="${k}" title="${h}" aria-label="Ajouter : ${h}">${t.icon || '▪'}</button>`; }).join('');
+  return `<div class="addgroup"><div class="addgl">${lab}</div><div class="addgb">${btns}</div></div>`;
+};
+$('addbar').innerHTML = FAM_ROWS.map((row) => `<div class="addrow">${row.map(famGroup).join('')}</div>`).join('');
 $('addbar').onclick = (e) => { const b = e.target.closest('[data-add]'); if (b) addComp(b.dataset.add); };
 function renderList() {
   if (!comps.length) { $('complist').innerHTML = '<p class="hint">Aucun composant. Ajoutez une LED, un bouton, un potentiomètre ou les capteurs du drone.</p>'; return; }
@@ -698,13 +995,15 @@ function renderList() {
       <div class="ctl"><label>Couleur</label><select data-k="color">${Object.keys(LEDCOL).map((k) => `<option ${k === c.color ? 'selected' : ''}>${k}</option>`).join('')}</select><span></span></div>`;
     if (c.type === 'button') ctl = `<div class="ctl"><label>Broche</label><select data-k="pin">${PINOPT(c.pin, DIG)}</select><span></span></div>
       <div class="ctl"><label>Autre borne</label><select data-k="wire"><option value="gnd" ${c.wire === 'gnd' ? 'selected' : ''}>GND (rappel au + interne)</option><option value="3v3" ${c.wire === '3v3' ? 'selected' : ''}>3V3 (rappel au 0 V interne)</option></select><span></span></div>`;
+    if (c.type === 'switch') ctl = `<div class="ctl"><label>Broche</label><select data-k="pin">${PINOPT(c.pin, DIG)}</select><span></span></div>
+      <div class="ctl"><label>Autre borne</label><select data-k="wire"><option value="gnd" ${c.wire === 'gnd' ? 'selected' : ''}>GND (rappel au + interne)</option><option value="3v3" ${c.wire === '3v3' ? 'selected' : ''}>3V3 (rappel au 0 V interne)</option></select><span></span></div>`;
     if (c.type === 'pot') ctl = `<div class="ctl"><label>Curseur sur</label><select data-k="pin">${PINOPT(c.pin, ['A0', 'A1', 'A2', 'A3', 'A4', 'A5'])}</select><span></span></div>
       <div class="ctl"><label>Tension</label><input type="range" min="0" max="3.3" step="0.01" value="${c.volts}" data-k="volts"><output>${fmt(c.volts)} V</output></div>`;
     if (c.type === 'motor') {
       const any = (k, list, none = true) => `<select data-k="${k}">${none ? `<option value="" ${c[k] ? '' : 'selected'}>aucune</option>` : ''}${PINOPT(c[k], list)}</select>`;
       const AN = ['A0', 'A1', 'A2', 'A3', 'A4', 'A5'];
       ctl = `<div class="ctl"><label>Type</label><select data-k="mode">${Object.entries(MODES).map(([k, l]) => `<option value="${k}" ${k === c.mode ? 'selected' : ''}>${l}</option>`).join('')}</select><span></span></div>
-        ${MPINK[c.mode].map((k) => `<div class="ctl"><label>${{ pwm: 'PWM (commande)', dir: 'Sens', in1: 'IN1 (PWM)', in2: 'IN2 (PWM)' }[k]}</label>${any(k, DIG, false)}<span></span></div>`).join('')}
+        ${(MPINK[c.mode] || []).map((k) => `<div class="ctl"><label>${{ pwm: 'PWM (commande)', dir: 'Sens', in1: 'IN1 (PWM)', in2: 'IN2 (PWM)' }[k]}</label>${any(k, DIG, false)}<span></span></div>`).join('')}
         <div class="ctl"><label>Codeur voie A</label>${any('encA', DIG)}<span></span></div>
         <div class="ctl"><label>Codeur voie B</label>${any('encB', DIG)}<span></span></div>
         <div class="ctl"><label>Impulsions/tour</label><select data-k="ppr">${[12, 48, 100, 360, 500].map((n) => `<option ${n === +c.ppr ? 'selected' : ''}>${n}</option>`).join('')}</select><span></span></div>
@@ -714,19 +1013,26 @@ function renderList() {
         <div class="ctl"><label>Couple de charge</label><input type="range" min="0" max="0.1" step="0.001" value="${c.Cr}" data-k="Cr"><output>${fmt(c.Cr * 1000, 0)} mN·m</output></div>
         <div class="s" data-live="${c.id}"></div>`;
     }
-    if (c.type === 'rgb') ctl = `${[0, 1, 2].map((i) => `<div class="ctl"><label>LED ${i + 1}</label><div class="row" style="gap:4px;flex-wrap:nowrap">${['r', 'g', 'b'].map((k) => `<select data-k="${k}${i + 1}" aria-label="${k.toUpperCase()}${i + 1}" style="min-width:0;flex:1">${DIG.map((n) => `<option ${n === c[k + (i + 1)] ? 'selected' : ''} value="${n}">${k.toUpperCase()} ${n}</option>`).join('')}</select>`).join('')}</div><span></span></div>`).join('')}
-      <div class="ctl"><label>Montage</label><select data-k="common"><option value="cathode" ${c.common === 'cathode' ? 'selected' : ''}>cathode commune : allumée à 1</option><option value="anode" ${c.common === 'anode' ? 'selected' : ''}>anode commune : allumée à 0</option></select><span></span></div>
-      <div class="s">Chaque composante suit le rapport cyclique de sa broche (PWM d'un timer ou sortie logique). Broches PWM conseillées : D5, D6, D8, D9, D10, D11, A2 à A5.</div>`;
+    if (c.type === 'rgb') ctl = `${[['pinR', 'R (rouge)'], ['pinG', 'G (vert)'], ['pinB', 'B (bleu)']].map(([k, lab]) => `<div class="ctl"><label>Ligne ${lab}</label><select data-k="${k}">${PINOPT(c[k], DIG)}</select><span></span></div>`).join('')}
+      <div class="ctl"><label>Commun</label><select data-k="common"><option value="anode" ${c.common === 'anode' ? 'selected' : ''}>Anode commune → 3V3 (actif à 0)</option><option value="cathode" ${c.common === 'cathode' ? 'selected' : ''}>Cathode commune → GND (actif à 1)</option></select><span></span></div>
+      <div class="s">Bandeau de <b>3 lampes RGB</b> (schéma à <b>anode commune</b>) : les LEDs d'une même couleur sont câblées <b>en série</b> et partagent une ligne — G, R, B — via sa résistance (Rg/Rr/Rb). Les 3 lampes affichent donc <b>la même couleur</b>. Une couleur s'allume quand sa ligne est mise à <b>0</b> ; en PWM, le rapport cyclique règle le niveau.</div>`;
     if (c.type === 'serial6') ctl = `<div class="ctl"><label>Émission périodique</label><input type="checkbox" data-k="send" ${c.send ? 'checked' : ''}><span></span></div>
       <div class="ctl"><label>Période (ms)</label><input type="number" min="50" step="50" value="${c.period}" data-k="period"><span></span></div>
       <div class="ctl"><label>Trame émise</label><input type="text" data-k="msg" value="${esc(c.msg)}"><span></span></div>
       <div class="s">Capteur série sur USART6 (D1 = PC6 = TX, D0 = PC7 = RX, 115200 bauds). Envoie « trame + CRLF » vers le MCU à la période indiquée ; le voyant « reçu MCU » s'allume quand le firmware émet. Les octets transitent aussi par le moniteur série (onglet USART6).</div>`;
-    if (c.type === 'spi595') ctl = `<div class="ctl"><label>CS (actif bas)</label><select data-k="cs">${PINOPT(c.cs, DIG)}</select><span></span></div>
-      <div class="s">Registre à décalage 74HC595 sur SPI2 (maître) : SCK = D13 (PI1), MOSI = D11 (PB15), CS piloté par logiciel sur la broche choisie. Chaque octet envoyé (CS bas) s'affiche sur les 8 LED (bit 7 à gauche). La ligne MISO renvoie 0. Les sorties <b>Q0 à Q7</b> sont sélectionnables comme voies de l'oscilloscope (groupe « Composants ») — niveau logique 0/3,3 V, QH′ série ≈ Q7.</div>`;
+    if (c.type === 'dfplayer') ctl = `<div class="ctl"><label>Carte SD : MP3</label><input type="file" class="dffile" accept="audio/*,.mp3" multiple aria-label="Ajouter des fichiers MP3"><span></span></div>
+      ${(c._files && c._files.length) ? `<div class="s">🎵 <b>${c._files.length} piste(s)</b> chargée(s) — jouées sur les HP de l'ordinateur :<br>${c._files.map((f, i) => `${i + 1}. ${esc(f.name)}`).join('<br>')}<br><button data-dfclear="${c.id}" style="margin-top:6px">Vider la carte SD</button></div>` : `<div class="s">Aucun fichier. Ajoute des <b>MP3</b> : ils font office de carte SD et <b>sortent sur les haut-parleurs de l'ordinateur</b> quand le firmware envoie « lire piste N » (0x03). <i>(Conservés le temps de la session, non sauvegardés au rechargement.)</i></div>`}
+      <div class="s">Lecteur <b>DFPlayer Mini</b> sur <b>USART6</b> : la broche <b>D1</b> (PC6 = TX du MCU) va vers RX du module (9600 bauds en vrai). Décode les <b>trames de 10 octets</b> <code>7E FF 06 CMD FB PH PL CKH CKL EF</code> :<br>• <code>0x03</code> lire piste n° · <code>0x06</code> volume (0–30) · <code>0x0D</code>/<code>0x0E</code> lecture/pause · <code>0x16</code> stop · <code>0x01</code>/<code>0x02</code> suivant/préc · <code>0x08</code> boucle · <code>0x04</code>/<code>0x05</code> volume ±.</div>`;
+    if (c.type === 'joystick') ctl = ['Haut ↑', 'Bas ↓', 'Gauche ←', 'Droite →'].map((lab, i) => { const k = ['pinUp', 'pinDown', 'pinLeft', 'pinRight'][i]; return `<div class="ctl"><label>${lab}</label><select data-k="${k}">${PINOPT(c[k], DIG)}</select><span></span></div>`; }).join('') +
+      `<div class="ctl"><label>Direction appuyée</label><select data-k="wire"><option value="gnd" ${c.wire === 'gnd' ? 'selected' : ''}>force 0 (vers GND)</option><option value="3v3" ${c.wire === '3v3' ? 'selected' : ''}>force 1 (vers 3V3)</option></select><span></span></div>
+      <div class="s">Joystick <b>numérique</b> (type D-pad, 4 directions = <b>4 entrées TOR</b>). <b>Déplace le manche à la souris</b> (diagonales possibles) ou clique une flèche. Au repos la broche est <b>flottante</b> → configure un <b>rappel interne</b> côté MCU (<code>GPIO_PULLUP</code> si « force 0 », <code>GPIO_PULLDOWN</code> si « force 1 »).</div>`;
+    if (c.type === 'ws2815') ctl = `<div class="ctl"><label>CS (actif bas)</label><select data-k="cs">${PINOPT(c.cs, DIG)}</select><span></span></div>
+      <div class="s">Ruban de <b>5 LED RGB adressables</b> type <b>WS2815</b>, piloté en SPI2 : DIN sur MOSI = D11 (PB15), horloge SCK = D13, sélection par CS logiciel. Chaque bit WS est encodé sur <b>3 bits SPI</b> (<code>0b100</code> = 0, <code>0b110</code> = 1), <b>24 bits GRB</b> par LED (ordre G, R, B), MSB d'abord. L'affichage se verrouille sur le « reset » (≥ 8 bits à 0, p. ex. des octets 0x00). Envoie 5 × 3 octets de couleur encodés, puis un reset.</div>`;
     if (c.type === 'mcp4822') ctl = `<div class="ctl"><label>CS (actif bas)</label><select data-k="cs">${PINOPT(c.cs, DIG)}</select><span></span></div>
       <div class="s">DAC MCP4822 (double 12 bits) sur SPI2 : SCK = D13, SDI = D11 (MOSI), CS piloté par logiciel sur la broche choisie. Trame 16 bits par voie — bit 15 = canal (0 = A, 1 = B), bit 13 = gain (1 = ×1, 0 = ×2), bit 12 = SHDN, bits 11:0 = valeur. Vref interne = 2,048 V → pleine échelle 2,048 V (×1) ou 4,096 V (×2). Écriture seule (MISO = 0). Les sorties <b>VOUTA</b> et <b>VOUTB</b> sont sélectionnables comme voies de l'oscilloscope (groupe « Composants »).</div>`;
-    if (TYPES[c.type].i2c) ctl = `<div class="s">I2C1 : SDA = D14 (PB9), SCL = D15 (PB8), adresse 0x${TYPES[c.type].i2c.toString(16)} (8 bits : 0x${(TYPES[c.type].i2c * 2).toString(16)}).</div>`;
-    return `<div class="card ${c.id === selId ? 'sel' : ''}" data-id="${c.id}"><div class="row"><span class="t">${TYPES[c.type].label}</span><button class="x" data-del="${c.id}" aria-label="Retirer">Retirer</button></div>${ctl}</div>`;
+    if (c.type === 'minimu9') ctl = `<div class="s">Pololu MinIMU-9 v5 sur I2C1 (SDA = D14/PB9, SCL = D15/PB8). Deux puces ST : <b>LSM6DS33</b> accéléro+gyro à l'adresse <b>0x6B</b> (WHO_AM_I 0x69, carte de registres identique au LSM6DSO), et <b>LIS3MDL</b> magnétomètre 3 axes à <b>0x1E</b> (WHO_AM_I 0x3D). Accéléro/gyro issus de l'attitude de la scène ; champ magnétique = champ terrestre (~0,48 G, inclinaison 60°) tourné selon l'attitude.</div>`;
+    else if (TYPES[c.type].i2c) ctl = `<div class="s">I2C1 : SDA = D14 (PB9), SCL = D15 (PB8), adresse 0x${TYPES[c.type].i2c.toString(16)} (8 bits : 0x${(TYPES[c.type].i2c * 2).toString(16)}).</div>`;
+    return `<div class="card ${c.id === selId ? 'sel' : ''}" data-id="${c.id}"><div class="row"><span class="t"><span class="ci">${TYPES[c.type].icon || ''}</span>${TYPES[c.type].label}</span><button class="x" data-del="${c.id}" aria-label="Retirer">Retirer</button></div>${ctl}</div>`;
   }).join('');
 }
 function syncList(c) {
@@ -736,7 +1042,7 @@ function syncList(c) {
 $('complist').addEventListener('input', (e) => {
   const card = e.target.closest('.card'), k = e.target.dataset.k; if (!card || !k) return;
   const c = comps.find((x) => x.id === +card.dataset.id); if (!c) return;
-  if (k === 'pin' || (c.type === 'motor' && MLAB[k])) releaseComp(c);
+  if (k.startsWith('pin') || (c.type === 'motor' && MLAB[k])) releaseComp(c);
   if (e.target.type === 'checkbox') c[k] = e.target.checked;
   else c[k] = ['volts', 'E', 'Cr', 'ppr', 'period'].includes(k) ? parseFloat(e.target.value) : e.target.value;
   if (k === 'volts') e.target.nextElementSibling.textContent = fmt(c.volts) + ' V';
@@ -748,7 +1054,17 @@ $('complist').addEventListener('input', (e) => {
 });
 $('complist').addEventListener('click', (e) => {
   const d = e.target.dataset.del; if (d) { removeComp(+d); return; }
+  const dc = e.target.dataset.dfclear; if (dc) { const c = comps.find((x) => x.id === +dc); if (c) { (c._files || []).forEach((f) => URL.revokeObjectURL(f.url)); c._files = []; c._audio && c._audio.pause(); renderList(); } return; }
   const card = e.target.closest('.card'); if (card && selId !== +card.dataset.id) { selId = +card.dataset.id; renderComps(); document.querySelectorAll('#complist .card').forEach((x) => x.classList.toggle('sel', x === card)); }
+});
+// DFPlayer : chargement de fichiers MP3 (carte SD virtuelle) joués sur les HP de l'ordinateur.
+$('complist').addEventListener('change', (e) => {
+  if (!e.target.classList.contains('dffile')) return;
+  const card = e.target.closest('.card'); const c = card && comps.find((x) => x.id === +card.dataset.id); if (!c) return;
+  c._files = c._files || [];
+  for (const f of e.target.files) c._files.push({ name: f.name, url: URL.createObjectURL(f) });
+  e.target.value = '';
+  renderList();
 });
 
 // ---------------------------------------------------------------- écran tactile
@@ -782,7 +1098,109 @@ $('sc-mode').onchange = (e) => { sc.mode = e.target.value; sc.restart(board.time
 $('sc-restart').onclick = () => sc.restart(board.time);
 $('sc-radial').onchange = (e) => { sc.radial = e.target.checked; save(); };
 $('sc-obst').onchange = (e) => { sc.obstacle = e.target.checked ? { h: 0.25, x0: 0.05, x1: 0.6 } : null; save(); };
-function sensorsPresent() { return comps.some((c) => c.type === 'vl53' || c.type === 'lsm' || c.type === 'mpu'); }
+
+// ----- Onglet MinIMU 3D : orientation du module Pololu MinIMU-9 -----
+const rig = board.imuRig;
+const wrap180 = (v) => ((v % 360) + 540) % 360 - 180;   // ramène un angle dans -180..180
+const ICTL = [['roll', 'Roulis (axe X)', -180, 180, 1, '°'], ['pitch', 'Tangage (axe Y)', -180, 180, 1, '°'], ['yaw', 'Lacet (axe Z)', -180, 180, 1, '°']];
+function imuSync() { if (!$('i-roll')) return; for (const [k, , , , , u] of ICTL) { $('i-' + k).value = rig[k]; $('io-' + k).textContent = Math.round(rig[k]) + ' ' + u; } }
+function imuRefresh() { imuSync(); ilSync(); drawImu(); imuReadout(); }
+const ILCTL = [['x', 'Accél. X', 0], ['y', 'Accél. Y', 1], ['z', 'Accél. Z', 2]];
+function ilSync() { if (!$('il-x')) return; for (const [k, , i] of ILCTL) { $('il-' + k).value = rig.lin[i]; $('ilo-' + k).textContent = rig.lin[i].toFixed(1) + ' m/s²'; } }
+// Câblage de l'onglet (tolérant à un index.html non à jour : n'interrompt jamais le reste de app.js).
+if ($('ictl') && rig) {
+  $('ictl').innerHTML = ICTL.map(([k, l, mi, ma, st]) => `<div class="ctl"><label for="i-${k}">${l}</label><input type="range" id="i-${k}" min="${mi}" max="${ma}" step="${st}"><output id="io-${k}"></output></div>`).join('');
+  $('ictl').addEventListener('input', (e) => { rig[e.target.id.slice(2)] = parseFloat(e.target.value); imuRefresh(); save(); });
+  $('i-reset').onclick = () => { rig.roll = rig.pitch = rig.yaw = 0; imuRefresh(); save(); };
+  $('i-spinz').onclick = () => { rig.yaw = wrap180(rig.yaw + 90); imuRefresh(); save(); };
+  if ($('i-pitch90')) $('i-pitch90').onclick = () => { rig.pitch = wrap180(rig.pitch + 90); imuRefresh(); save(); };
+  if ($('i-roll90')) $('i-roll90').onclick = () => { rig.roll = wrap180(rig.roll + 90); imuRefresh(); save(); };
+  $('ilctl').innerHTML = ILCTL.map(([k, l]) => `<div class="ctl"><label for="il-${k}">${l}</label><input type="range" id="il-${k}" min="-30" max="30" step="0.5"><output id="ilo-${k}"></output></div>`).join('');
+  $('ilctl').addEventListener('input', (e) => { rig.lin[ILCTL.find(([k]) => k === e.target.id.slice(3))[2]] = parseFloat(e.target.value); imuRefresh(); save(); });
+  if ($('i-home')) $('i-home').onclick = () => { rig.roll = rig.pitch = rig.yaw = 0; rig.lin = [0, 0, 0]; rig.imp = [0, 0, 0]; imuRefresh(); save(); };
+  $('i-shake').onclick = () => { rig.shake(); imuRefresh(); };
+  $('i-lzero').onclick = () => { rig.lin = [0, 0, 0]; rig.imp = [0, 0, 0]; imuRefresh(); save(); };
+  // Faire tourner le module à la souris : horizontal = lacet, vertical = tangage, Maj = roulis.
+  const icv = $('icv');
+  if (icv) {
+    let drag = null;
+    icv.style.cursor = 'grab'; icv.style.touchAction = 'none';
+    icv.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY, roll: rig.roll, yaw: rig.yaw, pitch: rig.pitch, rollMode: e.shiftKey }; icv.setPointerCapture(e.pointerId); icv.style.cursor = 'grabbing'; e.preventDefault(); });
+    icv.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y, k = 0.5;
+      if (drag.rollMode) rig.roll = wrap180(drag.roll + dx * k); else rig.yaw = wrap180(drag.yaw + dx * k);
+      rig.pitch = wrap180(drag.pitch - dy * k);
+      imuRefresh();
+    });
+    const end = () => { if (drag) { drag = null; icv.style.cursor = 'grab'; save(); } };
+    icv.addEventListener('pointerup', end); icv.addEventListener('pointercancel', end);
+  }
+}
+
+function imuReadout() {
+  const el = $('ireadout'); if (!el) return;
+  const t = rig.truth(), f3 = (a, n) => a.map((x) => (+x).toFixed(n)).join('&nbsp;·&nbsp;');
+  el.innerHTML = `<table style="width:100%;border-collapse:collapse;font:12px/1.5 var(--mono)">
+    <tr><td style="color:#8f8b83">Accéléro (g)</td><td style="text-align:right;color:#ff8787">${f3(t.acc, 2)}</td></tr>
+    <tr><td style="color:#8f8b83">Gyro (°/s)</td><td style="text-align:right;color:#74c0fc">${f3(t.gyr, 0)}</td></tr>
+    <tr><td style="color:#8f8b83">Magnéto (G)</td><td style="text-align:right;color:#b197fc">${f3(t.mag, 2)}</td></tr>
+    <tr><td style="color:#8f8b83">Cap (atan2 My,&nbsp;Mx)</td><td style="text-align:right;color:#ffd43b">${t.heading.toFixed(0)}°</td></tr></table>`;
+}
+// Projection oblique (monde z vers le haut) d'une orientation 3D : châssis + axes capteur + nord.
+function drawImu() {
+  const cv = $('icv'); if (!cv) return; const g = cv.getContext('2d'), W = cv.width, H = cv.height;
+  g.fillStyle = '#0d0f12'; g.fillRect(0, 0, W, H);
+  const CX = W / 2, CY = H / 2 + 26, S = 110;
+  const az = -37 * Math.PI / 180, el = 26 * Math.PI / 180;
+  const caz = Math.cos(az), saz = Math.sin(az), sel = Math.sin(el), cel = Math.cos(el);
+  const P = ([x, y, z]) => { const X = x * caz + y * saz, Y = -x * saz + y * caz; return [CX + X * S, CY + (Y * sel - z * cel) * S]; };
+  const depth = ([x, y, z]) => -saz * cel * x + caz * cel * y + sel * z;    // profondeur vers l'observateur (tri peintre)
+  const seg = (a, b, col, wd) => { const p = P(a), q = P(b); g.strokeStyle = col; g.lineWidth = wd; g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(q[0], q[1]); g.stroke(); };
+  const axisFrom = (o, v, col, lab, r) => { const O = P(o), q = P(v); g.strokeStyle = col; g.lineWidth = 2.6; g.beginPath(); g.moveTo(O[0], O[1]); g.lineTo(q[0], q[1]); g.stroke(); g.fillStyle = col; g.beginPath(); g.arc(q[0], q[1], r || 3.2, 0, 7); g.fill(); if (lab) { g.font = 'bold 13px system-ui'; g.fillText(lab, q[0] + 5, q[1] - 3); } };
+  const shade = (b) => { const c = Math.round(Math.max(0, Math.min(1, b)) * 255); return `rgb(${Math.round(0.78 * c)},${Math.round(0.40 * c)},${Math.round(0.20 * c)})`; };  // brun du module × luminosité
+  // sol : cercle de boussole
+  g.strokeStyle = '#232833'; g.lineWidth = 1; g.beginPath();
+  for (let a = 0; a <= 360; a += 6) { const p = P([1.05 * Math.cos(a * Math.PI / 180), 1.05 * Math.sin(a * Math.PI / 180), 0]); a ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); }
+  g.stroke();
+  axisFrom([0, 0, 0], [1.25, 0, 0], '#c9b45b', 'N', 3);     // nord (monde +x)
+  g.fillStyle = '#5c636e'; g.font = '11px system-ui';
+  for (const [v, l] of [[[0, 1.12, 0], 'E'], [[-1.12, 0, 0], 'S'], [[0, -1.12, 0], 'O']]) { const q = P(v); g.fillText(l, q[0] - 3, q[1] + 3); }
+  // --- parallélépipède : module Pololu (L×l×h dans le repère capteur), tourné dans le monde ---
+  const L = 1.4, Wd = 0.95, Hh = 0.34;
+  const V = [[1, 1, 1], [-1, 1, 1], [-1, -1, 1], [1, -1, 1], [1, 1, -1], [-1, 1, -1], [-1, -1, -1], [1, -1, -1]]
+    .map(([sx, sy, sz]) => rig.toWorld([sx * L / 2, sy * Wd / 2, sz * Hh / 2]));
+  const faces = [
+    { idx: [0, 1, 2, 3], n: [0, 0, 1] }, { idx: [7, 6, 5, 4], n: [0, 0, -1] },
+    { idx: [0, 3, 7, 4], n: [1, 0, 0] }, { idx: [2, 1, 5, 6], n: [-1, 0, 0] },
+    { idx: [1, 0, 4, 5], n: [0, 1, 0] }, { idx: [3, 2, 6, 7], n: [0, -1, 0] },
+  ];
+  const light = [0.35, -0.5, 0.78];
+  for (const f of faces) f.d = f.idx.reduce((s, i) => s + depth(V[i]), 0) / 4;
+  faces.sort((a, b) => a.d - b.d);                          // du plus loin au plus proche
+  for (const f of faces) {
+    const nw = rig.toWorld(f.n), b = 0.42 + 0.58 * Math.max(0, nw[0] * light[0] + nw[1] * light[1] + nw[2] * light[2]);
+    g.beginPath(); f.idx.forEach((i, k) => { const p = P(V[i]); k ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); }); g.closePath();
+    g.fillStyle = shade(b); g.fill(); g.strokeStyle = 'rgba(10,10,12,.55)'; g.lineWidth = 1; g.stroke();
+  }
+  // repère du coin « pin 1 » sur la face supérieure
+  const pin1 = P(rig.toWorld([L / 2 - 0.12, Wd / 2 - 0.12, Hh / 2])); g.fillStyle = '#ffd43b'; g.beginPath(); g.arc(pin1[0], pin1[1], 3, 0, 7); g.fill();
+  // axes du capteur (depuis le centre du module), dessinés par-dessus
+  const C = [0, 0, 0];
+  axisFrom(C, rig.toWorld([L / 2 + 0.45, 0, 0]), '#ff6b6b', 'X');
+  axisFrom(C, rig.toWorld([0, Wd / 2 + 0.45, 0]), '#51cf66', 'Y');
+  axisFrom(C, rig.toWorld([0, 0, Hh / 2 + 0.5]), '#5b9bff', 'Z');
+  // --- trièdre de référence fixe (monde), en bas à gauche ---
+  const rO = [70, H - 46], rS = 34, rP = (v) => { const X = v[0] * caz + v[1] * saz, Y = -v[0] * saz + v[1] * caz; return [rO[0] + X * rS, rO[1] + (Y * sel - v[2] * cel) * rS]; };
+  const rAx = (v, col, lab) => { const q = rP(v); g.strokeStyle = col; g.lineWidth = 2; g.beginPath(); g.moveTo(rO[0], rO[1]); g.lineTo(q[0], q[1]); g.stroke(); g.fillStyle = col; g.font = 'bold 11px system-ui'; g.fillText(lab, q[0] + 3, q[1] + 3); };
+  g.fillStyle = '#6b7280'; g.font = '10px system-ui'; g.fillText('monde', rO[0] - 14, rO[1] + 24);
+  rAx([1, 0, 0], '#c9b45b', 'N'); rAx([0, 1, 0], '#7a8694', 'E'); rAx([0, 0, 1], '#7a8694', 'haut');
+  $('itext').textContent = board.sensors && comps.some((c) => c.type === 'minimu9')
+    ? 'MinIMU-9 branché : le firmware lit ces valeurs (LSM6DS33 0x6B, LIS3MDL 0x1E).'
+    : 'Ajoutez le composant Pololu MinIMU-9 (onglet Composants) pour que le firmware lise ces valeurs.';
+}
+imuSync(); ilSync();
+function sensorsPresent() { return comps.some((c) => c.type === 'vl53' || c.type === 'lsm' || c.type === 'minimu9'); }
 function drawScene() {
   const cv = $('scv'), g = cv.getContext('2d'), W = cv.width, H = cv.height;
   const t = board.time, st = sc.state(t);
@@ -847,10 +1265,10 @@ async function selectExample(id) {
   const ex = examples.find((x) => x.id === id); if (!ex) return;
   const bytes = await gunzip(ex.gz);
   for (const t of RECO[id] || []) {
-    if (t === 'pot' && !comps.some((c) => c.type === 'pot' && c.pin === 'A0')) addComp('pot', { pin: 'A0', x: 990, y: 480 });
-    else if (t === 'led' && !comps.some((c) => c.type === 'led' && c.pin === 'D9')) addComp('led', { pin: 'D9', x: 800, y: 170 });
-    else if (t === 'motor' && !comps.some((c) => c.type === 'motor')) addComp('motor', { x: 700, y: 300 });
-    else if (t === 'rgb' && !comps.some((c) => c.type === 'rgb')) addComp('rgb', { x: 700, y: 520 });
+    if (t === 'pot' && !comps.some((c) => c.type === 'pot' && c.pin === 'A0')) addComp('pot', { pin: 'A0', x: 40, y: 500 });
+    else if (t === 'led' && !comps.some((c) => c.type === 'led' && c.pin === 'D9')) addComp('led', { pin: 'D9', x: 180, y: 500 });
+    else if (t === 'motor' && !comps.some((c) => c.type === 'motor')) addComp('motor', { x: 40, y: 600 });
+    else if (t === 'rgb' && !comps.some((c) => c.type === 'rgb')) addComp('rgb', { x: 310, y: 600 });
     else if (TYPES[t].i2c) addComp(t);
   }
   if (/_usart6$/.test(id) && SER.u6 && $('port')) { monPort = 'u6'; $('port').value = 'u6'; $('mon').textContent = SER.u6.text; }
@@ -956,9 +1374,11 @@ function frameUI(now) {
   for (const c of comps) {
     const g = svg.querySelector(`.comp[data-id="${c.id}"]`); if (!g) continue;
     if (c.type === 'rgb') {
+      // 3 lignes communes G/R/B : les LEDs d'une couleur sont en série → les 3 lampes
+      // affichent la même couleur. Anode commune : actif à l'état bas (couleur ∝ temps à 0).
+      const v = ['pinR', 'pinG', 'pinB'].map((k) => { const p = PIN[c[k]]; if (!p) return 0; const o = board.gpio[p.port].outputState(p.bit); if (!o.driven) return 0; return c.common === 'anode' ? 1 - o.duty : o.duty; });
+      const m = Math.max(...v), col = `rgb(${v.map((x) => Math.round(Math.sqrt(x) * 255)).join(',')})`;
       for (let i = 0; i < 3; i++) {
-        const v = ['r', 'g', 'b'].map((k) => { const p = PIN[c[k + (i + 1)]]; if (!p) return 0; const o = board.gpio[p.port].outputState(p.bit); if (!o.driven) return 0; return c.common === 'anode' ? 1 - o.duty : o.duty; });
-        const m = Math.max(...v), col = `rgb(${v.map((x) => Math.round(Math.sqrt(x) * 255)).join(',')})`;
         g.querySelector(`.rgbled[data-i="${i}"]`)?.setAttribute('fill', m > 0.004 ? col : '#333');
         const gl = g.querySelector(`.rgbglow[data-i="${i}"]`); if (gl) { gl.setAttribute('color', col); gl.setAttribute('opacity', Math.min(1, Math.sqrt(m) * 1.1).toFixed(2)); }
       }
@@ -969,7 +1389,9 @@ function frameUI(now) {
       c._ang = ((c._ang || 0) + (running ? m.rpm / 3000 * 360 * dtw : 0)) % 360;
       g.querySelector('.rotor')?.setAttribute('transform', `rotate(${c._ang.toFixed(1)} 220 39)`);
       const i1 = g.querySelector('.minfo'); if (i1) i1.textContent = `${Math.round(m.rpm)} tr/min`;
-      const i2 = g.querySelector('.minfo2'); if (i2) i2.textContent = `U = ${fmt(m.u, 1)} V · I = ${fmt(m.i, 2)} A`;
+      const i2 = g.querySelector('.minfo2'), i3 = g.querySelector('.minfo3');
+      if (i3) { if (i2) i2.textContent = `${fmt(m.u, 1)} V`; i3.textContent = `${fmt(m.i, 2)} A`; }   // vertical : 2 lignes
+      else if (i2) i2.textContent = `${fmt(m.u, 1)} V · ${fmt(m.i, 2)} A`;                            // horizontal : 1 ligne
     }
     if (c.type === 'serial6') {
       if (running && c.send && board.usart6.enabled && board.usart6.rxQueue.length < 64 &&
@@ -982,9 +1404,16 @@ function frameUI(now) {
       g.querySelector('.s6rx')?.setAttribute('fill', lit(c._rxAt) > 0.5 ? '#ffd60a' : '#333');
       const rt = g.querySelector('.s6rxt'); if (rt) rt.textContent = (c._rxline || '').slice(-18);
     }
-    if (c.type === 'spi595') {
-      const byte = c._byte || 0;
-      for (let i = 0; i < 8; i++) g.querySelector(`.s595[data-b="${i}"]`)?.setAttribute('fill', (byte >> i) & 1 ? '#ffd60a' : '#333');
+    if (c.type === 'dfplayer') {
+      const tk = g.querySelector('.dftrk'); if (tk) tk.textContent = c.track || '--';
+      const vl = g.querySelector('.dfvol'); if (vl) vl.textContent = c.vol ?? '--';
+      const playing = c.state === 'play';
+      const st = g.querySelector('.dfstate'); if (st) { st.setAttribute('fill', playing ? '#6fdc9b' : '#e0a458'); st.textContent = playing ? '▶ Lecture' : c.state === 'pause' ? '⏸ Pause' : '⏹ Arrêt'; }
+      const spk = g.querySelector('.dfspk'); if (spk) spk.setAttribute('r', playing && running ? (17 + 1.8 * Math.abs(Math.sin(board.time * 6))).toFixed(1) : '18');
+    }
+    if (c.type === 'ws2815') {
+      const px = c._pix || [];
+      for (let i = 0; i < 5; i++) { const p = px[i] || [0, 0, 0]; g.querySelector(`.wsled[data-i="${i}"]`)?.setAttribute('fill', `rgb(${p[0]},${p[1]},${p[2]})`); }
     }
     if (c.type === 'mcp4822') {
       const bw = (v) => Math.round(Math.max(0, Math.min(1, v / 4.096)) * 120);
@@ -1006,6 +1435,7 @@ function frameUI(now) {
       statWall = now; statSim = board.time; statInstr = instrTotal;
     }
     if (document.querySelector('#p-scene.show')) drawScene();
+    try { board.imuRig?.tick(0.25); if (document.querySelector('#p-imu.show')) { drawImu(); imuReadout(); } } catch (e) { /* l'IMU ne doit jamais figer la boucle de rendu */ }
     for (const c of comps) if (c.type === 'motor') {
       const el = document.querySelector(`[data-live="${c.id}"]`), m = motors.get(c.id);
       if (el && m) el.textContent = `Rapport cyclique ${fmt(m.alpha * 100, 0)} % · U moyenne ${fmt(m.u, 2)} V · I ${fmt(m.i, 3)} A · ${Math.round(m.rpm)} tr/min · couple ${fmt(m.k * m.i * 1000, 1)} mN·m`;
@@ -1031,7 +1461,8 @@ Instructions exécutées ${instrTotal.toLocaleString('fr-FR')}`;
 
 // ---------------------------------------------------------------- état mémorisé
 function snapshot() {
-  return { comps: comps.map(({ pressed, ...c }) => c), jumpers: jumpers.map((j) => ({ ...j })), scene: { mode: sc.mode, h0: sc.h0, vDesc: sc.vDesc, amp: sc.amp, freq: sc.freq, roll: sc.roll, pitch: sc.pitch, wobble: sc.wobble, tofNoise: sc.tofNoise, imuNoise: sc.imuNoise, biasZ: sc.accBias[2], radial: sc.radial, obstacle: sc.obstacle }, clock: $('clock').value, ex: $('fwsel').value };
+  const persist = (c) => { const o = {}; for (const k in c) { if (k === 'pressed' || k[0] === '_' || ['up', 'down', 'left', 'right'].includes(k)) continue; o[k] = c[k]; } return o; };
+  return { comps: comps.map(persist), jumpers: jumpers.map((j) => ({ ...j })), scene: { mode: sc.mode, h0: sc.h0, vDesc: sc.vDesc, amp: sc.amp, freq: sc.freq, roll: sc.roll, pitch: sc.pitch, wobble: sc.wobble, tofNoise: sc.tofNoise, imuNoise: sc.imuNoise, biasZ: sc.accBias[2], radial: sc.radial, obstacle: sc.obstacle }, imu: { roll: rig.roll, pitch: rig.pitch, yaw: rig.yaw, lin: [...rig.lin] }, clock: $('clock').value, ex: $('fwsel').value };
 }
 function save() { try { localStorage.setItem('stm32f746-sim', JSON.stringify(snapshot())); } catch {} }
 window.claude?.hot?.snapshot?.(snapshot);
@@ -1040,6 +1471,7 @@ function restore(s) {
   if (Array.isArray(s.comps)) { comps = s.comps.filter((c) => TYPES[c.type]); nextId = Math.max(1, ...comps.map((c) => c.id + 1)); for (const c of comps) if (SPIDEV.includes(c.type)) c.cs ??= SPI_CS[c.type]; }
   if (Array.isArray(s.jumpers)) jumpers = s.jumpers.filter((j) => isPinName(j.a) && isPinName(j.b));
   if (s.scene) { const { biasZ, ...rest } = s.scene; Object.assign(sc, rest); sc.accBias[2] = biasZ || 0; }
+  if (s.imu) { rig.roll = s.imu.roll || 0; rig.pitch = s.imu.pitch || 0; rig.yaw = s.imu.yaw || 0; if (Array.isArray(s.imu.lin)) rig.lin = s.imu.lin.slice(0, 3); }
   if (s.clock) $('clock').value = s.clock;
   return true;
 }
@@ -1048,10 +1480,18 @@ async function boot(hot) {
   let st = hot && hot.comps ? hot : null;
   if (!st) try { st = JSON.parse(localStorage.getItem('stm32f746-sim')); } catch {}
   if (!restore(st)) {
-    comps = [newComp('vl53', { x: 700, y: 40 }), newComp('lsm', { x: 870, y: 40 }), newComp('button', { pin: 'D2', x: 700, y: 170 }), newComp('led', { pin: 'D9', x: 800, y: 170 }), newComp('pot', { pin: 'A0', x: 990, y: 480 })];
+    comps = [];                                 // établi vide au premier démarrage
     sc.mode = 'oscillation'; sc.h0 = 1.0;
   }
-  applyAll(); buildScopeBar(); renderComps(); renderJumpers(); renderList(); sceneSync(); placeLCD();
+  try {
+    applyAll(); buildScopeBar(); renderComps(); renderJumpers(); renderList(); sceneSync(); imuSync(); placeLCD();
+  } catch (e) {
+    // Un composant corrompu dans la sauvegarde ne doit jamais empêcher le simulateur de démarrer :
+    // on repart d'un établi vide et le chargement du firmware se poursuit normalement.
+    console.error('Rendu initial impossible (sauvegarde corrompue ?) — établi réinitialisé :', e);
+    comps = []; jumpers = [];
+    try { applyAll(); buildScopeBar(); renderComps(); renderJumpers(); renderList(); sceneSync(); imuSync(); placeLCD(); } catch (_) {}
+  }
   $('lcdmsg').textContent = 'Chargement des exemples…';
   requestAnimationFrame(step);
   try {
@@ -1062,7 +1502,7 @@ async function boot(hot) {
     examples = JSON.parse(new TextDecoder().decode(await new Blob(chunks).arrayBuffer()));
   } catch (e) { banner('Exemples indisponibles : ' + e.message + '. Ouvrez votre propre firmware.'); }
   $('fwsel').innerHTML = examples.map((x, i) => `<option value="${x.id}">Exemple ${i + 1} · ${esc(x.title)}</option>`).join('') + '<option value="__file">Ouvrir un fichier…</option>';
-  const first = (st && examples.some((x) => x.id === st.ex)) ? st.ex : '05_lvgl';
+  const first = (st && examples.some((x) => x.id === st.ex)) ? st.ex : (examples[0] && examples[0].id);   // Exemple 1 par défaut
   $('fwsel').value = first;
   await selectExample(first);
 }
