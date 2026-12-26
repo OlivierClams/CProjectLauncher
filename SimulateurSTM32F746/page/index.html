@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Simulateur STM32F746G-DISCO</title>
-<meta name="version" content="3.11.28 (CalVer 2026.12.26)">
-<meta name="application-name" content="Simulateur STM32F746G-DISCO v3.11.28">
+<meta name="version" content="3.12.0 (CalVer 2026.12.26)">
+<meta name="application-name" content="Simulateur STM32F746G-DISCO v3.12.0">
 <meta name="date" content="2026-12-24">
 <meta name="claude:search" content="Simulateur dans le navigateur d'une carte de développement STM32F746G-DISCO : il exécute le vrai binaire ARM (.elf, .hex, .bin) compilé pour le microcontrôleur, avec écran LCD tactile, LED, bandeau de LED RGB, hacheur et moteur à courant continu, boutons, potentiomètre, port série et capteurs (télémètre multizone VL53L5CX, centrales inertielles). La page ressemble à un établi d'électronique sombre où la carte et les composants sont reliés par des fils, avec un moniteur série et un traceur de courbes. Équivalent d'un simulateur de microcontrôleur en ligne pour l'enseignement de l'électronique embarquée.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -30,30 +30,41 @@ input[type=range]{accent-color:var(--acc);width:100%}
 <style>
 header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;border-bottom:1px solid var(--line);background:#1d2024}
 header h1{font-size:19px;font-weight:700;margin:0;letter-spacing:.2px;white-space:nowrap}
-header h1 span{color:var(--mute);font-weight:500}
-.grow{flex:1}
+header h1 span{color:var(--mute);font-weight:500;font-size:12px;letter-spacing:0}
+/* Le choix d'horloge reste toujours en haut à droite ; les compteurs passent à sa gauche si la place le permet, sinon dessous */
+#clock{margin-left:auto}
+.stats{display:flex;flex-direction:column;align-items:flex-end;margin-left:auto;min-width:190px;line-height:1.3}
+.stats + #clock{margin-left:0}
+@media(max-width:1619px){
+  #clock{margin-left:auto!important}
+  .stats{order:3;flex:1 0 100%;flex-direction:row;justify-content:flex-end;gap:14px}
+}
+@media(max-width:1275px){
+  header h1{order:-2;flex:1 1 calc(100% - 215px);width:0} #clock{order:-1;flex:none}
+}
+@media(max-width:680px){
+  header h1{white-space:normal;flex-basis:100%} #clock{margin-left:0!important}
+}
 #run{background:var(--acc);border-color:var(--acc);color:#1b0d07;font-weight:700;min-width:118px}
 #run.on{background:var(--panel2);border-color:var(--acc);color:var(--ink)}
-#fwsel{max-width:300px}
+#fwsel{flex:1 1 150px;min-width:150px;max-width:300px}
 .stat{font:13px var(--mono);color:var(--mute);white-space:nowrap}
 .stat b{color:var(--ink);font-weight:600}
 #banner{display:none;padding:9px 16px;background:#3a1d1a;border-bottom:1px solid #6b2c25;color:#ffd9d2;font-size:14px}
 #banner.info{background:#1f2a22;border-color:#2f4c3a;color:#d8f2e2}
 </style>
 <header>
-  <h1>Simulateur STM32F746G-DISCO <span>v3.11.28 · 2026.12.26</span></h1>
+  <h1>Simulateur STM32F746G-DISCO <span>v3.12.0 · 2026.12.26</span></h1>
   <select id="fwsel" aria-label="Firmware"></select>
   <button id="open">Ouvrir un firmware…</button>
   <input id="file" type="file" accept=".elf,.hex,.bin,.axf,.out,application/octet-stream" hidden>
   <button id="run">▶ Démarrer</button>
   <button id="restart" title="Reset de la carte">↺ Redémarrer</button>
+  <div class="stats"><span class="stat" id="st-time">t = <b>0,000 s</b></span><span class="stat" id="st-speed">—</span></div>
   <select id="clock" aria-label="Horloge">
     <option value="rt">Temps réel</option>
     <option value="exact">1 instruction = 1 cycle</option>
   </select>
-  <span class="grow"></span>
-  <span class="stat" id="st-time">t = <b>0,000 s</b></span>
-  <span class="stat" id="st-speed">—</span>
 </header>
 <div id="banner"></div>
 
@@ -141,6 +152,12 @@ pre.regs{font:13px/1.5 var(--mono);margin:0;white-space:pre-wrap}
 .help p,.help li{font-size:14px;color:#d7d3ca}
 .help code{font:13px var(--mono);background:#16181b;padding:1px 4px;border-radius:4px}
 .help pre{font:12.5px/1.5 var(--mono);background:#16181b;padding:10px;border-radius:8px;overflow-x:auto}
+.nform{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:flex-end}
+.nform label{font-size:13px;color:var(--mute)}
+.nform label:not(.row) input,.nform select{display:block;width:9.5em;color:var(--ink);margin-top:3px}
+.nform .row{min-height:38px}
+.nlog{font:12.5px/1.5 var(--mono);background:#141619;border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:8px;height:120px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.nrx{color:#8fd0ff}.ntx{color:#ffc27a}.nev{color:var(--mute)}
 table.pins{border-collapse:collapse;font-size:13px;width:100%}
 table.pins td,table.pins th{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left}
 </style>
@@ -149,6 +166,7 @@ table.pins td,table.pins th{border-bottom:1px solid var(--line);padding:4px 6px;
     <button role="tab" data-p="comp" aria-selected="true">Composants</button>
     <button role="tab" data-p="scene">Scène drone</button>
     <button role="tab" data-p="imu">MinIMU 3D</button>
+    <button role="tab" data-p="net">Réseau</button>
     <button role="tab" data-p="cpu">Processeur</button>
     <button role="tab" data-p="help">Aide</button>
   </div>
@@ -187,6 +205,34 @@ table.pins td,table.pins th{border-bottom:1px solid var(--line);padding:4px 6px;
       <p class="hint"><b>Faites glisser le module à la souris</b> (clic maintenu) pour le faire tourner : horizontal = lacet, vertical = tangage, <b>Maj</b>+glisser = roulis. Ou utilisez les curseurs. L'<b>accéléro</b> suit la gravité, le <b>gyro</b> mesure la vitesse de rotation (pendant que vous bougez), le <b>magnéto</b> suit le nord. Repère capteur : <b style="color:#ff6b6b">X</b> rouge, <b style="color:#51cf66">Y</b> vert, <b style="color:#5b9bff">Z</b> bleu. La flèche <b>N</b> indique le nord magnétique. Ajoutez le composant Pololu MinIMU-9 (onglet Composants) pour que le firmware lise ces valeurs sur I2C1.</p>
     </div>
   </div>
+  <div class="pane" id="p-net">
+    <h3>Liaison Ethernet</h3>
+    <div class="card">
+      <div class="t" id="n-link"></div>
+      <div class="s" id="n-board"></div>
+      <div class="s" id="n-count"></div>
+      <div class="row" style="margin-top:8px"><button id="n-cable">Débrancher le câble</button><button id="n-ping">Ping vers la carte</button><span class="s" id="n-pingr" role="status"></span></div>
+    </div>
+    <div class="card" id="n-msg" role="status" style="display:none;border-color:#6b2c25;color:#ffd9d2"></div>
+    <h3>PC virtuel</h3>
+    <div class="nform">
+      <label>Adresse du PC <input type="text" id="n-pcip" value="192.168.0.1" inputmode="decimal"></label>
+      <label>Adresse de la carte <input type="text" id="n-bip" placeholder="automatique" inputmode="decimal"></label>
+      <label class="row" style="gap:6px"><input type="checkbox" id="n-dhcp" checked> serveur DHCP</label>
+    </div>
+    <div class="hint" id="n-err2" role="alert"></div>
+    <h3>Sockets du PC</h3>
+    <div class="nform">
+      <label>Type <select id="n-kind"><option value="tcpc">Client TCP</option><option value="tcps">Serveur TCP</option><option value="udp">UDP</option></select></label>
+      <label id="n-rw">Port de la carte <input type="text" id="n-rport" value="5001" inputmode="numeric"></label>
+      <label id="n-lw">Port du PC <input type="text" id="n-lport" value="6000" inputmode="numeric"></label>
+      <button id="n-add">Ouvrir</button>
+    </div>
+    <div class="hint" id="n-err" role="alert"></div>
+    <div id="n-socks"></div>
+    <div class="row"><h3 style="margin:12px 0 8px">Trames</h3><button id="n-fclear" class="x">Effacer</button></div>
+    <pre class="nlog" id="n-frames" style="height:240px" aria-label="Journal des trames"></pre>
+  </div>
   <div class="pane" id="p-cpu">
     <pre class="regs" id="regs"></pre>
     <h3>Messages</h3>
@@ -219,8 +265,13 @@ table.pins td,table.pins th{border-bottom:1px solid var(--line);padding:4px 6px;
       <li>USART1 (ST-LINK, moniteur série) et autres USART/UART, avec la durée réelle des caractères</li>
       <li>I2C1 à I2C4 (HAL : mode RELOAD, NACK…), TIM1 à TIM14 (base de temps, interruptions, PWM), ADC1/2/3</li>
       <li>FMC/SDRAM 8 Mo, LTDC (2 couches, CLUT, alpha), DMA2D, RNG, CRC, dalle tactile FT5336 sur I2C3</li>
+      <li>Ethernet : MAC et DMA à descripteurs (interruption 61), sommes de contrôle matérielles, PHY LAN8742A en RMII (adresse 0)</li>
     </ul>
-    <p>Non simulés (lectures et écritures conservées, avec un message) : DMA1/2, SPI, RTC, SAI, SDMMC, USB, Ethernet, QSPI. Les cycles d'horloge ne sont pas exacts : en « Temps réel », chaque instruction compte pour plusieurs cycles afin que HAL_Delay et les temporisations suivent la montre.</p>
+    <p>Non simulés (lectures et écritures conservées, avec un message) : DMA1/2, SPI, RTC, SAI, SDMMC, USB, QSPI. Les cycles d'horloge ne sont pas exacts : en « Temps réel », chaque instruction compte pour plusieurs cycles afin que HAL_Delay et les temporisations suivent la montre.</p>
+    <h3>Ethernet et sockets UDP/TCP</h3>
+    <p>Cliquez sur le connecteur <b>Ethernet</b> de la carte pour ouvrir l'onglet Réseau. Le câble relie la carte à un <b>PC virtuel</b> (192.168.0.1/24 par défaut) qui fournit DHCP (la carte reçoit 192.168.0.100), DNS (le nom <code>pc</code>), réponse au ping et sockets UDP, client TCP et serveur TCP. Les projets CubeMX/CubeIDE avec lwIP conviennent, avec ou sans FreeRTOS, avec l'ancien ou le nouveau pilote <code>HAL_ETH</code>.</p>
+    <p>Broches de la carte : PA1 REF_CLK, PA2 MDIO, PA7 CRS_DV, PC1 MDC, PC4 RXD0, PC5 RXD1, PG11 TX_EN, PG13 TXD0, PG14 TXD1 (fonction alternative 11). Une horloge, une broche ou le mode RMII oubliés sont signalés dans l'onglet Processeur.</p>
+    <p>Ce réseau reste <b>dans la page</b> : la carte ne peut joindre ni Internet, ni un vrai programme de votre ordinateur, ni un autre simulateur. Le cache de données n'est pas simulé : sur la vraie carte, rendez non cachable la zone des descripteurs et des tampons Ethernet, ou désactivez le cache D.</p>
     <h3>Connecteur Arduino</h3>
     <table class="pins"><thead><tr><th>Broche</th><th>STM32</th><th>Fonctions utiles</th></tr></thead><tbody id="pintab"></tbody></table>
     <h3>Hacheur et moteur à courant continu</h3>

@@ -3,6 +3,7 @@ import { Board, DCMotor } from './src/board.js';
 import { renderLCD } from './src/lcd.js';
 import { symbolAt } from './src/loader.js';
 import { hex, SystemReset, CpuHalt } from './src/cpu.js';
+import { networkUI } from './src/netui.js';
 import { Scope, SCOPE_COLORS as SCOPE_COL } from './src/scope.js';
 
 const $ = (id) => document.getElementById(id);
@@ -411,8 +412,8 @@ function staticBoard() {
   <rect x="26" y="28" width="630" height="430" rx="14" fill="url(#pcb)" stroke="#3a3f47" stroke-width="2"/>
   <circle cx="44" cy="46" r="7" fill="#0b0c0e" stroke="#555a62"/><circle cx="638" cy="46" r="7" fill="#0b0c0e" stroke="#555a62"/>
   <circle cx="44" cy="440" r="7" fill="#0b0c0e" stroke="#555a62"/><circle cx="638" cy="440" r="7" fill="#0b0c0e" stroke="#555a62"/>
-  <g id="btn-stlink" style="cursor:pointer"><title>Analyseurs : afficher / masquer le moniteur série, le traceur et l'oscilloscope (plus de place pour l'établi)</title><rect x="54" y="2" width="60" height="58" rx="4" fill="transparent"/><text x="84" y="13" text-anchor="middle" font-size="9.5" font-weight="700" fill="#e0a458">Analyseurs</text><rect x="62" y="20" width="44" height="22" rx="3" fill="url(#metal)"/><text x="84" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">ST-LINK USB</text></g>
-  <rect x="128" y="18" width="62" height="26" rx="3" fill="url(#metal)"/><text x="159" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">Ethernet</text>
+  <g id="btn-stlink" style="cursor:pointer"><title>Analyseurs : afficher / masquer le moniteur série, le traceur et l'oscilloscope (plus de place pour l'établi)</title><rect x="54" y="0" width="66" height="62" rx="4" fill="transparent"/><text x="87" y="13" text-anchor="middle" font-size="14" font-weight="700" fill="#e0a458">Analyseurs</text><rect x="56" y="18" width="62" height="26" rx="3" fill="url(#metal)"/><text x="87" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">ST-LINK USB</text></g>
+  <g id="btn-eth" style="cursor:pointer"><title>Ethernet : ouvrir l'onglet Réseau (PC virtuel, sockets UDP/TCP, trames)</title><rect x="122" y="14" width="74" height="48" rx="4" fill="transparent"/><rect x="128" y="18" width="62" height="26" rx="3" fill="url(#metal)"/><rect id="ethlink" x="132" y="37" width="8" height="4" rx="1" fill="#1c3b25"/><rect id="ethact" x="178" y="37" width="8" height="4" rx="1" fill="#3b2e12"/><text x="159" y="58" text-anchor="middle" font-size="10" fill="#8f8b83">Ethernet</text></g>
   <rect x="58" y="68" width="524" height="314" rx="6" fill="#060708" stroke="#2c3036"/>
   <rect x="70" y="80" width="500" height="290" rx="2" fill="#0a0b0c"/>
   <text x="66" y="410" font-size="15" font-weight="700" fill="#e9e5dc" letter-spacing=".5">STM32F746G-DISCO</text>
@@ -1023,6 +1024,7 @@ svg.addEventListener('pointerdown', (e) => {
   if (e.target.closest('#btn-user')) { board.gpio[8].setExternal(11, 1); svg.setPointerCapture(e.pointerId); drag = { user: true }; return; }
   if (e.target.closest('#btn-reset')) { resetBoard(); return; }
   if (e.target.closest('#btn-stlink')) { $('benchwrap').classList.toggle('monhidden'); fitBench(); placeLCD(); return; }
+  if (e.target.closest('#btn-eth')) { showPane('net'); return; }
   const jEl = e.target.closest('.jumper'); if (jEl) { removeJumper(+jEl.dataset.jumper); return; }
   const pinEl = e.target.closest('.pin'); if (pinEl) { togglePinJumper(pinEl.dataset.pin); return; }
   if (!g) return;
@@ -1357,13 +1359,14 @@ function loadFirmware(bytes, name) {
   } catch (e) { banner('Impossible de charger ' + name + ' : ' + e.message); return false; }
   fwName = name; faultShown = false; banner(null);
   monNote(`\n— ${name} chargé (${board.firmware.format.toUpperCase()}, ${Math.round(board.firmware.size / 1024)} Ko en flash) —\n`);
-  sc.restart(0);
+  netUI.reset(); sc.restart(0);
   series.clear(); plotX = 0; plotDirty = true; scope.reset();
   applyAll();
   lastWall = performance.now();
   return true;
 }
 async function selectExample(id) {
+  if (id === '14_sockets_udp_tcp') { netUI.example(); showPane('net'); }
   const ex = examples.find((x) => x.id === id); if (!ex) return;
   const bytes = await gunzip(ex.gz);
   for (const t of RECO[id] || []) {
@@ -1467,6 +1470,7 @@ function frameUI(now) {
   }
   // LED de la carte et composants
   const ld = board.gpio[8].outputState(1).duty;
+  netUI.leds(now);
   $('ld1glow').setAttribute('opacity', ld.toFixed(2));
   for (const c of comps) if (c.type === 'led') {
     const p = PIN[c.pin], el = svg.querySelector(`.comp[data-id="${c.id}"] .glow`);
@@ -1540,6 +1544,7 @@ function frameUI(now) {
       if (el && m) el.textContent = `Rapport cyclique ${fmt(m.alpha * 100, 0)} % · U moyenne ${fmt(m.u, 2)} V · I ${fmt(m.i, 3)} A · ${Math.round(m.rpm)} tr/min · couple ${fmt(m.k * m.i * 1000, 1)} mN·m`;
     }
     if (document.querySelector('#p-cpu.show')) showRegs();
+    netUI.slow();
   }
 }
 function showRegs() {
@@ -1561,7 +1566,7 @@ Instructions exécutées ${instrTotal.toLocaleString('fr-FR')}`;
 // ---------------------------------------------------------------- état mémorisé
 function snapshot() {
   const persist = (c) => { const o = {}; for (const k in c) { if (k === 'pressed' || k[0] === '_' || ['up', 'down', 'left', 'right'].includes(k)) continue; o[k] = c[k]; } return o; };
-  return { comps: comps.map(persist), jumpers: jumpers.map((j) => ({ ...j })), scene: { mode: sc.mode, h0: sc.h0, vDesc: sc.vDesc, amp: sc.amp, freq: sc.freq, roll: sc.roll, pitch: sc.pitch, wobble: sc.wobble, tofNoise: sc.tofNoise, imuNoise: sc.imuNoise, biasZ: sc.accBias[2], radial: sc.radial, obstacle: sc.obstacle }, imu: { roll: rig.roll, pitch: rig.pitch, yaw: rig.yaw, lin: [...rig.lin] }, clock: $('clock').value, ex: $('fwsel').value };
+  return { net: netUI.snapshot(), comps: comps.map(persist), jumpers: jumpers.map((j) => ({ ...j })), scene: { mode: sc.mode, h0: sc.h0, vDesc: sc.vDesc, amp: sc.amp, freq: sc.freq, roll: sc.roll, pitch: sc.pitch, wobble: sc.wobble, tofNoise: sc.tofNoise, imuNoise: sc.imuNoise, biasZ: sc.accBias[2], radial: sc.radial, obstacle: sc.obstacle }, imu: { roll: rig.roll, pitch: rig.pitch, yaw: rig.yaw, lin: [...rig.lin] }, clock: $('clock').value, ex: $('fwsel').value };
 }
 function save() { try { localStorage.setItem('stm32f746-sim', JSON.stringify(snapshot())); } catch {} }
 window.claude?.hot?.snapshot?.(snapshot);
@@ -1572,8 +1577,13 @@ function restore(s) {
   if (s.scene) { const { biasZ, ...rest } = s.scene; Object.assign(sc, rest); sc.accBias[2] = biasZ || 0; }
   if (s.imu) { rig.roll = s.imu.roll || 0; rig.pitch = s.imu.pitch || 0; rig.yaw = s.imu.yaw || 0; if (Array.isArray(s.imu.lin)) rig.lin = s.imu.lin.slice(0, 3); }
   if (s.clock) $('clock').value = s.clock;
+  try { netUI.restore(s.net); } catch (e) { console.error('Réseau : réglages ignorés', e); }
   return true;
 }
+
+// ---------------------------------------------------------------- réseau Ethernet
+function showPane(id) { document.querySelector(`aside [data-p="${id}"]`)?.click(); }
+const netUI = networkUI({ board, $, esc, save, isRunning: () => running });
 
 async function boot(hot) {
   let st = hot && hot.comps ? hot : null;

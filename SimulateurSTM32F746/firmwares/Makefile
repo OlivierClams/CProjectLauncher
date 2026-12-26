@@ -27,3 +27,8 @@ SRC_05_lvgl := $(SRC_04_lcd_tactile) $(shell find $(LVGL)/src $(LVGL)/demos/widg
 ULD := $(EXT)/xcube/Drivers/BSP/Components/vl53l5cx/modules
 EXTRA_06_drone_capteurs := -I$(ULD)
 SRC_06_drone_capteurs := $(ULD)/vl53l5cx_api.c
+
+# lwIP 2.2 dans ../ext/lwip (https://github.com/lwip-tcpip/lwip)
+LWIP := $(EXT)/lwip
+EXTRA_14_sockets_udp_tcp := -DHAL_ETH_MODULE_ENABLED -DBOARD_NO_SYSTICK_HANDLER -I$(LWIP)/src/include -I$(LWIP)/contrib/ports/freertos/include -I$(RTOS)/include -I$(RTOS)/portable/GCC/ARM_CM7/r0p1
+SRC_14_sockets_udp_tcp := $(HAL)/Src/stm32f7xx_hal_eth.c $(wildcard $(LWIP)/src/core/*.c $(LWIP)/src/core/ipv4/*.c $(LWIP)/src/api/*.c) $(LWIP)/src/netif/ethernet.c $(LWIP)/contrib/ports/freertos/sys_arch.c $(addprefix $(RTOS)/, tasks.c queue.c list.c timers.c event_groups.c portable/MemMang/heap_4.c portable/GCC/ARM_CM7/r0p1/port.c)

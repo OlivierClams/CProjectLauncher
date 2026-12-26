@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulateur STM32F746G-DISCO</title>
+<meta name="version" content="3.11.30 (CalVer 2026.12.26)">
+<meta name="application-name" content="Simulateur STM32F746G-DISCO v3.11.30">
+<meta name="date" content="2026-12-24">
+<meta name="claude:search" content="Simulateur dans le navigateur d'une carte de développement STM32F746G-DISCO : il exécute le vrai binaire ARM (.elf, .hex, .bin) compilé pour le microcontrôleur, avec écran LCD tactile, LED, bandeau de LED RGB, hacheur et moteur à courant continu, boutons, potentiomètre, port série et capteurs (télémètre multizone VL53L5CX, centrales inertielles). La page ressemble à un établi d'électronique sombre où la carte et les composants sont reliés par des fils, avec un moniteur série et un traceur de courbes. Équivalent d'un simulateur de microcontrôleur en ligne pour l'enseignement de l'électronique embarquée.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#17191d;--panel:#202328;--panel2:#272a31;--line:#363a43;--ink:#ece8df;--mute:#a9a59c;--acc:#ff6a3d;--acc2:#e0a458;--ok:#4cc38a;--bad:#ff5c5c;--mono:"IBM Plex Mono",ui-monospace,Consolas,monospace}
+:root[data-theme=light],:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+button,select,input{font:inherit;color:inherit}
+button{background:var(--panel2);border:1px solid var(--line);border-radius:8px;min-height:38px;padding:0 12px;cursor:pointer}
+button:hover{border-color:#525865}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc2);outline-offset:2px}
+select,input[type=text],input[type=number]{background:var(--panel2);border:1px solid var(--line);border-radius:8px;min-height:38px;padding:0 8px;font-size:15px}
+input[type=range]{accent-color:var(--acc);width:100%}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;border-bottom:1px solid var(--line);background:#1d2024}
+header h1{font-size:19px;font-weight:700;margin:0;letter-spacing:.2px;white-space:nowrap}
+header h1 span{color:var(--mute);font-weight:500;font-size:12px;letter-spacing:0}
+/* Le choix d'horloge reste toujours en haut à droite ; les compteurs passent à sa gauche si la place le permet, sinon dessous */
+#clock{margin-left:auto}
+.stats{display:flex;flex-direction:column;align-items:flex-end;margin-left:auto;min-width:190px;line-height:1.3}
+.stats + #clock{margin-left:0}
+@media(max-width:1619px){
+  #clock{margin-left:auto!important}
+  .stats{order:3;flex:1 0 100%;flex-direction:row;justify-content:flex-end;gap:14px}
+}
+@media(max-width:1275px){
+  header h1{order:-2;flex:1 1 calc(100% - 215px);width:0} #clock{order:-1;flex:none}
+}
+@media(max-width:680px){
+  header h1{white-space:normal;flex-basis:100%} #clock{margin-left:0!important}
+}
+#run{background:var(--acc);border-color:var(--acc);color:#1b0d07;font-weight:700;min-width:118px}
+#run.on{background:var(--panel2);border-color:var(--acc);color:var(--ink)}
+#fwsel{flex:1 1 150px;min-width:150px;max-width:300px}
+.stat{font:13px var(--mono);color:var(--mute);white-space:nowrap}
+.stat b{color:var(--ink);font-weight:600}
+#banner{display:none;padding:9px 16px;background:#3a1d1a;border-bottom:1px solid #6b2c25;color:#ffd9d2;font-size:14px}
+#banner.info{background:#1f2a22;border-color:#2f4c3a;color:#d8f2e2}
+</style>
+<header>
+  <h1>Simulateur STM32F746G-DISCO <span>v3.11.30 · 2026.12.26</span></h1>
+  <select id="fwsel" aria-label="Firmware"></select>
+  <button id="open">Ouvrir un firmware…</button>
+  <input id="file" type="file" accept=".elf,.hex,.bin,.axf,.out,application/octet-stream" hidden>
+  <button id="run">▶ Démarrer</button>
+  <button id="restart" title="Reset de la carte">↺ Redémarrer</button>
+  <div class="stats"><span class="stat" id="st-time">t = <b>0,000 s</b></span><span class="stat" id="st-speed">—</span></div>
+  <select id="clock" aria-label="Horloge">
+    <option value="rt">Temps réel</option>
+    <option value="exact">1 instruction = 1 cycle</option>
+  </select>
+</header>
+<div id="banner"></div>
+
+<style>
+main{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:0;min-height:calc(100% - 60px)}
+@media(max-width:980px){main{grid-template-columns:minmax(0,1fr)}}
+#benchwrap{padding:14px 16px;border-right:1px solid var(--line);background:radial-gradient(circle at 30% 20%,#1f2227 0,#17191d 70%)}
+#bench{position:relative;width:100%;aspect-ratio:1100/700;user-select:none;touch-action:none}
+#bench svg{position:absolute;inset:0;width:100%;height:100%}
+#lcd{position:absolute;image-rendering:pixelated;cursor:crosshair;touch-action:none;background:#000}
+#lcdmsg{position:absolute;color:#c9c5bb;font-size:13px;text-align:center;pointer-events:none}
+.hint{color:var(--mute);font-size:13px;margin:6px 2px 0}
+</style>
+<main>
+<section id="benchwrap" class="monhidden">
+  <div id="bench">
+    <svg id="svg" viewBox="0 0 1100 700" aria-label="Établi : carte STM32F746G-DISCO et composants"></svg>
+    <canvas id="lcd" width="480" height="272" aria-label="Écran LCD tactile 480×272"></canvas>
+    <div id="lcdmsg"></div>
+  </div>
+<style>
+#addbar{flex-direction:column;align-items:stretch;gap:12px}
+.addrow{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px 16px}
+.addgroup{display:flex;flex-direction:column;gap:5px}
+.addgl{font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--mute)}
+.addgb{display:flex;flex-wrap:wrap;gap:6px}
+.addbtn{width:54px;height:48px;padding:0;font-size:26px;line-height:1;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:10px;background:var(--panel2);cursor:pointer}
+.addbtn svg{display:block;max-width:40px;max-height:34px}
+.ci{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;margin-right:7px;font-size:17px;min-width:24px}
+.ci svg{display:block;width:26px;height:22px}
+.addbtn:hover{border-color:var(--acc2);background:#20242a}
+#bottom{margin-top:10px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#141619}
+#bottom .tabs{background:#1b1e22}
+#mon{height:clamp(260px,48vh,620px);overflow:auto;margin:0;padding:10px 16px;font:13px/1.45 var(--mono);white-space:pre-wrap;color:#d9e8dc}
+#plot{display:none;width:100%;height:clamp(260px,48vh,620px)}
+#monbar{display:flex;flex-wrap:wrap;gap:8px;padding:8px 16px;border-top:1px solid var(--line)}
+#monin{flex:1;min-width:160px}
+/* Bouton « ST-LINK USB » de la carte : masque le moniteur/traceur/oscillo pour
+   dégager l'espace en dessous. L'établi garde EXACTEMENT la même taille et la même
+   position (en haut), que #bottom soit affiché ou caché — on ne touche qu'à #bottom. */
+#benchwrap.monhidden #bottom{display:none}
+</style>
+<section id="bottom">
+  <div class="tabs" role="tablist">
+    <button role="tab" data-b="mon" aria-selected="true">Moniteur série</button>
+    <button role="tab" data-b="plot">Traceur</button>
+    <button role="tab" data-b="scope">Oscilloscope</button>
+    <span class="grow"></span>
+    <label class="row stat" style="gap:6px;padding:0 8px"><input type="checkbox" id="plottruth" checked> valeurs réelles sur le traceur</label>
+    <button id="clear" style="min-height:32px">Effacer</button>
+  </div>
+  <pre id="mon" aria-live="off"></pre>
+  <canvas id="plot" aria-label="Traceur des valeurs reçues sur le port série"></canvas>
+  <canvas id="scope" aria-label="Oscilloscope multi-voies" style="display:none;width:100%;height:clamp(260px,48vh,620px)"></canvas>
+  <div id="scopebar" style="display:none;flex-wrap:wrap;gap:8px;padding:8px 16px;border-top:1px solid var(--line);align-items:center"></div>
+  <div id="monbar">
+    <select id="port" aria-label="Port série"></select>
+    <input id="monin" type="text" placeholder="Texte à envoyer à la carte" aria-label="Texte à envoyer">
+    <select id="eol" aria-label="Fin de ligne"><option value="\r">CR</option><option value="\n">LF</option><option value="\r\n">CR+LF</option><option value="">aucune</option></select>
+    <button id="send">Envoyer</button>
+  </div>
+</section>
+</section>
+
+<style>
+aside{display:flex;flex-direction:column;background:var(--panel)}
+.tabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{border:0;border-radius:8px 8px 0 0;background:transparent;color:var(--mute);flex:none}
+.tabs button[aria-selected=true]{background:var(--panel2);color:var(--ink);box-shadow:inset 0 -2px 0 var(--acc)}
+.pane{padding:14px 16px;display:none;overflow:auto}
+.pane.show{display:block}
+.pane h3{font-size:15px;margin:16px 0 8px}
+.pane h3:first-child{margin-top:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
+.card.sel{border-color:var(--acc2)}
+.card .t{font-weight:600}
+.card .s{color:var(--mute);font-size:13px}
+.ctl{display:grid;grid-template-columns:9.5em minmax(0,1fr) 4.6em;gap:6px 10px;align-items:center;margin:6px 0}
+.ctl label{font-size:14px;color:var(--mute)}
+.ctl output{font:13px var(--mono);text-align:right}
+.x{min-height:32px;padding:0 9px;margin-left:auto}
+pre.regs{font:13px/1.5 var(--mono);margin:0;white-space:pre-wrap}
+#scene canvas{width:100%;display:block;background:#121417;border:1px solid var(--line);border-radius:10px}
+.help p,.help li{font-size:14px;color:#d7d3ca}
+.help code{font:13px var(--mono);background:#16181b;padding:1px 4px;border-radius:4px}
+.help pre{font:12.5px/1.5 var(--mono);background:#16181b;padding:10px;border-radius:8px;overflow-x:auto}
+table.pins{border-collapse:collapse;font-size:13px;width:100%}
+table.pins td,table.pins th{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left}
+</style>
+<aside>
+  <div class="tabs" role="tablist">
+    <button role="tab" data-p="comp" aria-selected="true">Composants</button>
+    <button role="tab" data-p="scene">Scène drone</button>
+    <button role="tab" data-p="imu">MinIMU 3D</button>
+    <button role="tab" data-p="cpu">Processeur</button>
+    <button role="tab" data-p="help">Aide</button>
+  </div>
+  <div class="pane show" id="p-comp">
+    <h3>Ajouter</h3>
+    <div class="row" id="addbar"></div>
+    <h3>Sur l'établi</h3>
+    <div id="complist"></div>
+  </div>
+  <div class="pane" id="p-scene">
+    <div id="scene">
+      <canvas id="scv" width="560" height="300" aria-label="Vue de côté du drone et matrice des distances"></canvas>
+      <div class="hint" id="sctext"></div>
+      <h3>Mouvement</h3>
+      <div class="ctl"><label for="sc-mode">Profil</label>
+        <select id="sc-mode"><option value="fixe">Hauteur fixe</option><option value="descente">Descente d'atterrissage</option><option value="oscillation">Oscillation verticale</option></select><span></span></div>
+      <div id="scctl"></div>
+      <div class="row" style="margin-top:8px"><button id="sc-restart">Relancer le profil</button><label class="row" style="gap:6px"><input type="checkbox" id="sc-radial"> distances radiales</label><label class="row" style="gap:6px"><input type="checkbox" id="sc-obst"> objet au sol</label></div>
+      <p class="hint">Distances projetées sur l'axe du capteur par défaut (comme dans le TP) ; cochez « radiales » pour la distance le long de chaque zone. Zone 0 = coin haut-droit de la scène (numérotation du pilote ULD).</p>
+    </div>
+  </div>
+  <div class="pane" id="p-imu">
+    <div id="imu3d">
+      <canvas id="icv" width="560" height="300" aria-label="Orientation 3D du Pololu MinIMU-9"></canvas>
+      <div class="row" style="justify-content:space-between;align-items:center;gap:8px">
+        <div class="hint" id="itext" style="margin:0"></div>
+        <button id="i-home" title="Remettre le module à plat, sans accélération">Position initiale</button>
+      </div>
+      <h3>Orientation du module</h3>
+      <div id="ictl"></div>
+      <div class="row" style="margin-top:8px"><button id="i-reset">Remettre à plat</button><button id="i-spinz">Lacet +90°</button><button id="i-pitch90">Tangage +90°</button><button id="i-roll90">Roulis +90°</button></div>
+      <h3>Accélération linéaire (monde)</h3>
+      <div id="ilctl"></div>
+      <div class="row" style="margin-top:8px"><button id="i-shake">Secousse</button><button id="i-lzero">Annuler l'accél.</button></div>
+      <div id="ireadout"></div>
+      <p class="hint"><b>Faites glisser le module à la souris</b> (clic maintenu) pour le faire tourner : horizontal = lacet, vertical = tangage, <b>Maj</b>+glisser = roulis. Ou utilisez les curseurs. L'<b>accéléro</b> suit la gravité, le <b>gyro</b> mesure la vitesse de rotation (pendant que vous bougez), le <b>magnéto</b> suit le nord. Repère capteur : <b style="color:#ff6b6b">X</b> rouge, <b style="color:#51cf66">Y</b> vert, <b style="color:#5b9bff">Z</b> bleu. La flèche <b>N</b> indique le nord magnétique. Ajoutez le composant Pololu MinIMU-9 (onglet Composants) pour que le firmware lise ces valeurs sur I2C1.</p>
+    </div>
+  </div>
+  <div class="pane" id="p-cpu">
+    <pre class="regs" id="regs"></pre>
+    <h3>Messages</h3>
+    <div id="warns" class="s"></div>
+  </div>
+  <div class="pane help" id="p-help">
+    <h3>Commandes de l'établi</h3>
+    <p>Cliquez sur l'écran LCD pour le toucher. Bouton bleu = USER (PI11), bouton noir = RESET. Les composants se déplacent à la souris ; leurs réglages sont dans l'onglet Composants, où on les ajoute via les icônes (le survol affiche leur nom).</p>
+    <p><b>Relier deux broches :</b> cliquez une broche puis une autre pour poser un cavalier (clic sur le cavalier pour le retirer). Ex. D12 (MISO) ↔ D11 (MOSI) pour la boucle SPI, ou D1 ↔ D0 pour l'écho UART6. Les broches 3V3 / 5V / GND sont utilisables : relier une entrée à 3V3/5V la force à 1, à GND la force à 0.</p>
+    <h3>Moniteur série (ANSI/VT100)</h3>
+    <p>Le moniteur interprète les séquences d'échappement : <code>\x1b[r;cH</code> place le curseur ligne r, colonne c (écran de 24 lignes), <code>\x1b[2J</code> efface tout l'écran, <code>\x1b[K</code> efface la fin de ligne, <code>\x1b[nA/B/C/D</code> déplace le curseur. Pratique pour un tableau de bord mis à jour sur place. Le moniteur affiche aussi les caractères accentués (UTF-8).</p>
+    <h3>Traceur</h3>
+    <p>Le traceur lit les lignes reçues sur le port série et en trace les <b>nombres</b> sous forme de courbes dans le temps. Deux formats, au choix :</p>
+    <ul>
+      <li>des paires <code>nom=valeur</code> ou <code>nom:valeur</code> (une courbe par nom), ex. <code>printf("adc=%d w=%d\n", adc, rpm);</code> ;</li>
+      <li>ou des nombres seuls séparés par espace, virgule ou point-virgule (nommés <code>v1</code>, <code>v2</code>…), ex. <code>printf("%d %d\n", adc, rpm);</code>.</li>
+    </ul>
+    <p>Les lignes commençant par <code>#</code> sont ignorées. La case <b>« valeurs réelles sur le traceur »</b> superpose en pointillés la vérité de la simulation — <code>h_reel</code> (hauteur du drone, mm) et <code>w_reel</code> (vitesse moteur, tr/min) — pour comparer ce que le firmware mesure ou estime aux valeurs exactes du modèle.</p>
+    <h3>Ce qui est exécuté</h3>
+    <p>Le simulateur interprète instruction par instruction le binaire ARM compilé pour le STM32F746NG (Cortex-M7, Thumb-2, FPU simple précision) : vous chargez le même fichier <code>.elf</code> que celui flashé sur la vraie carte. Le cœur a été validé instruction par instruction contre QEMU sur plus de six millions d'instructions.</p>
+    <h3>Compiler pour le simulateur</h3>
+    <p>Un projet STM32CubeIDE ou CubeMX pour la STM32F746G-DISCO convient tel quel (fichier <code>Debug/projet.elf</code>). Avec GCC :</p>
+    <pre>arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 \
+  -mfloat-abi=hard -DSTM32F746xx -DUSE_HAL_DRIVER ... \
+  -T STM32F746NGHx_FLASH.ld -o projet.elf</pre>
+    <p>Formats : <code>.elf</code> (conseillé : noms de fonctions affichés en cas de faute), <code>.hex</code>, <code>.bin</code> (chargé à 0x08000000). Glissez-déposez le fichier sur la page.</p>
+    <h3>Périphériques simulés</h3>
+    <ul>
+      <li>RCC (PLL, overdrive), FLASH (programmation et effacement), PWR, SYSCFG, EXTI, GPIO A à K, NVIC, SysTick, DWT, chien de garde IWDG</li>
+      <li>USART1 (ST-LINK, moniteur série) et autres USART/UART, avec la durée réelle des caractères</li>
+      <li>I2C1 à I2C4 (HAL : mode RELOAD, NACK…), TIM1 à TIM14 (base de temps, interruptions, PWM), ADC1/2/3</li>
+      <li>FMC/SDRAM 8 Mo, LTDC (2 couches, CLUT, alpha), DMA2D, RNG, CRC, dalle tactile FT5336 sur I2C3</li>
+    </ul>
+    <p>Non simulés (lectures et écritures conservées, avec un message) : DMA1/2, SPI, RTC, SAI, SDMMC, USB, Ethernet, QSPI. Les cycles d'horloge ne sont pas exacts : en « Temps réel », chaque instruction compte pour plusieurs cycles afin que HAL_Delay et les temporisations suivent la montre.</p>
+    <h3>Connecteur Arduino</h3>
+    <table class="pins"><thead><tr><th>Broche</th><th>STM32</th><th>Fonctions utiles</th></tr></thead><tbody id="pintab"></tbody></table>
+    <h3>Hacheur et moteur à courant continu</h3>
+    <p>Modèle moyen d'un moteur de 12 V (R = 2 Ω, L = 2 mH, k = 0,023 V·s/rad, J = 2·10⁻⁵ kg·m², environ 4 800 tr/min à vide) : la tension appliquée vaut α·E, où α est le rapport cyclique mesuré sur la broche de commande. Trois montages : hacheur série (1 quadrant, diode de roue libre, conduction discontinue possible), pont en H « PWM + sens » (type L298N) et pont en H à deux PWM (IN1, IN2). La fréquence de découpage n'est pas simulée (pas d'ondulation de courant).</p>
+    <p>Sorties : codeur incrémental en quadrature (A en avance sur B en marche avant), lisible par un timer en mode codeur (par exemple TIM3 sur D1/D0, fonction alternative 2) ou par EXTI ; génératrice tachymétrique (0 à 3,3 V, ou 1,65 V ± 1,65 V pour un pont en H) ; mesure de courant (1,65 V + 0,33 V/A).</p>
+    <h3>Bandeau de 3 LED RGB</h3>
+    <p>Neuf entrées (R, V, B de chaque LED), à cathode commune (allumée à 1) ou à anode commune (allumée à 0). La luminosité suit le rapport cyclique de la PWM.</p>
+    <h3>Capteurs du TP drone</h3>
+    <p>VL53L5CX (0x29), LSM6DSO (0x6A) et MPU-6050 (0x68) se branchent sur I2C1 (D14 = SDA, D15 = SCL). Le VL53L5CX répond au pilote officiel ST « ULD » (v1.x et 2.0) : séquence de démarrage, téléchargement du firmware, DCI, flux de mesures 4×4 ou 8×8 jusqu'à 60 Hz. Les valeurs suivent la scène de l'onglet « Scène drone ».</p>
+  </div>
+</aside>
+</main>
+
+
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

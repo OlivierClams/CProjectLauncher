@@ -1,13 +1,17 @@
 # Simulateur STM32F746G-DISCO — serveur Node.js
 
+**Version : v3.12.0** (CalVer 2026.12.26)
+
 ## Ce que fait l'application
 - **Page unique** `https://<adresse>/simstm32/` : le simulateur de la carte STM32F746G-DISCO
-  (écran tactile, LED, boutons, potentiomètre, moniteur série, traceur, capteurs du TP drone).
+  (écran tactile, LED, boutons, potentiomètre, moniteur série, traceur, capteurs du TP drone, Ethernet).
+- **Ethernet** : le réseau est virtuel et reste dans le navigateur (sockets UDP/TCP entre le firmware et un PC simulé).
+  Le serveur n'ouvre aucun socket pour les étudiants : son isolement réseau est inchangé.
 - **Tout le calcul se fait dans le navigateur** de chaque étudiant : le Pi ne fait que distribuer
   environ 1 Mo de fichiers, une fois par visite. La charge reste négligeable même avec une classe entière.
 - **Aucune donnée n'est enregistrée sur le Pi** : les firmwares que les étudiants ouvrent restent
   dans leur navigateur et ne sont jamais envoyés au serveur. Le serveur n'accepte que GET et HEAD.
-- Les six firmwares d'exemple sont dans `page/examples.json`.
+- Les firmwares d'exemple sont dans `page/examples.json`.
 
 ## Installation (une fois)
 ```bash

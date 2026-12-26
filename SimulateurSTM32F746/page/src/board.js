@@ -2,6 +2,8 @@
 import { CortexM7, BusFault, CpuHalt, SystemReset } from './cpu.js';
 import { parseFirmware } from './loader.js';
 import { FT5336, DroneScene, VL53L5CX, LSM6DSO, MPU6050, LSM6DS33, LIS3MDL, ImuRig, DCMotor } from './devices.js';
+import { ethernet } from './eth.js';
+import { VirtualPC } from './net.js';
 export { DCMotor };
 
 const KB = 1024, MB = 1024 * 1024;
@@ -1075,6 +1077,8 @@ export class Board {
     this.rng = add(new RNG(this, 'RNG', 0x50060800));
     this.crc = add(new CRC(this, 'CRC', 0x40023000));
     this.iwdg = add(new IWDG(this, 'IWDG', 0x40003000));
+    this.net = new VirtualPC();                                    // PC virtuel au bout du câble Ethernet
+    this.eth = add(new (ethernet(Periph))(this, this.net));
     this.cpuHz = HSI;
     this.time = 0;               // temps simulé (s)
     this.cyclesPerInstr = 1;     // ajusté par l'ordonnanceur en mode « temps réel »
@@ -1097,7 +1101,7 @@ export class Board {
       [0x40002800, 'RTC'], [0x40002C00, 'WWDG'], [0x40003C00, 'SPI3'], [0x40004000, 'SPDIFRX'],
       [0x40006400, 'CAN1'], [0x40006800, 'CAN2'], [0x40006C00, 'HDMI-CEC'], [0x40007400, 'DAC'], [0x40002400, 'LPTIM1'],
       [0x40011C00, 'SDMMC1'], [0x40013000, 'SPI1'], [0x40013400, 'SPI4'], [0x40015000, 'SPI5'], [0x40015400, 'SPI6'],
-      [0x40015800, 'SAI1'], [0x40015C00, 'SAI2'], [0x40026000, 'DMA1'], [0x40026400, 'DMA2'], [0x40028000, 'ETHERNET'],
+      [0x40015800, 'SAI1'], [0x40015C00, 'SAI2'], [0x40026000, 'DMA1'], [0x40026400, 'DMA2'],
       [0x40040000, 'USB OTG HS'], [0x50000000, 'USB OTG FS'], [0x50050000, 'DCMI'], [0xA0001000, 'QUADSPI'], [0x40024000, 'BKPSRAM'],
       [0x40023000, 'CRC'],
     ];
