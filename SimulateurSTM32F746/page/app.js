@@ -489,7 +489,7 @@ const TYPES = {
   serial6: { label: 'Module série (USART6)', fam: 'uart', icon: uartIcon, size: [156, 78] },
   dfplayer: { label: 'DFPlayer Mini (USART6)', fam: 'uart', desc: 'lecteur MP3 microSD piloté en série (trames 10 octets 0x7E…0xEF)', icon: dfplayerIcon, size: [176, 92] },
   ws2815: { label: 'Ruban 5 LED RGB (SPI2 · WS2815)', fam: 'spi', desc: 'LED RGB adressables pilotées en SPI (encodage WS2812)', icon: ws2815Icon, size: [210, 72] },
-  mcp4822: { label: 'DAC MCP4822 (SPI2)', fam: 'spi', icon: dacIcon, size: [196, 86] },
+  mcp4822: { label: 'DAC MCP4822 (SPI2)', fam: 'spi', icon: dacIcon, size: [130, 86] },
 };
 // Composants branchés sur le bus SPI2 (un seul à la fois : un seul CS modélisé).
 const SPIDEV = ['ws2815', 'mcp4822'];
@@ -670,6 +670,26 @@ function invRotVec(vx, vy, rot) {
 }
 // Terminaux après rotation éventuelle du composant : on garde les mêmes broches cibles,
 // seules les positions des départs de fils sont recalculées (les fils se réorganisent).
+// Modules USART6 (série, DFPlayer) : pattes tournées avec le corps, noms en espace écran à côté
+// (0°/180°) ou au-dessus (90°/270°) de la patte, hors du passage des fils.
+const uartStubs = (xs, h) => xs.map((x) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`).join('');
+const uartNames = (xs, rot, w, h) => xs.map((x, i) => {
+  const m = rotPt(x, h - 7, rot, w, h), v = rot % 180 !== 0;
+  return `<text x="${m[0] + (v ? 0 : 4)}" y="${m[1] + (v ? -4 : 3)}" text-anchor="${v ? 'middle' : 'start'}" font-size="9" fill="#8f8b83">${['D0', 'D1'][i]}</text>`;
+}).join('');
+// Noms de broches en espace écran, hors du passage des fils : à côté de la patte (0°/180°, à gauche si side<0),
+// au-dessus de la patte (90°/270°). pins : [{x, l, side}], root : ordonnée locale où la patte touche le corps.
+const pinNames = (pins, rot, w, h, root = h - 14, size = 9) => pins.map((q) => {
+  const m = rotPt(q.x, (root + h) / 2, rot, w, h), e = rotPt(q.x, root, rot, w, h), L = q.side < 0;
+  const [x, y, a] = rot % 180 === 0 ? [m[0] + (L ? -4 : 4), m[1] + 3, L ? 'end' : 'start'] : rot === 90 ? [e[0] - 3, m[1] - 4, 'end'] : [e[0] + 3, m[1] - 4, 'start'];
+  return `<text x="${x}" y="${y}" text-anchor="${a}" font-size="${size}"${q.col ? ' font-weight="700"' : ''} fill="${q.col || '#8f8b83'}">${q.l}</text>`;
+}).join('');
+// Range les liaisons d'un composant dans l'ordre du connecteur, pour que les fils s'emboîtent sans se croiser :
+// de gauche à droite (à 0°), du plot le plus bas au plus haut, colonne alim/analogique en dernier.
+const wireRank = (to) => { const q = pinPos(to); return (q.x === XA ? 0 : 1000) + q.y; };
+const byWire = (list, key) => [...list].sort((a, b) => wireRank(key(b)) - wireRank(key(a)));
+// Trame reçue du module série : 18 derniers caractères, sur 1 ligne (0°/180°) ou 2 lignes de 9 (90°/270°)
+const s6Lines = (c) => { const t = (c._rxline || '').slice(-18); return (c.rot || 0) % 180 ? [t.slice(0, 9), t.slice(9)] : [t]; };
 function compTerminals(c) {
   const t = compTerminalsRaw(c);
   if (!c.rot) return t;
@@ -679,17 +699,21 @@ function compTerminals(c) {
 function compTerminalsRaw(c) {
   const [W, H] = TYPES[c.type].size;
   if (c.type === 'motor') {
-    const ks = [...(MPINK[c.mode] || []), 'encA', 'encB', 'tachy', 'cur'].filter((k) => c[k]);
+    const ks = byWire([...(MPINK[c.mode] || []), 'encA', 'encB', 'tachy', 'cur'].filter((k) => c[k]), (k) => c[k]);
     const col = { pwm: '#ff6a3d', in1: '#ff6a3d', in2: '#e0a458', dir: '#e0a458', encA: '#7aa7ff', encB: '#5fd4d4', tachy: '#4cc38a', cur: '#d87ad8' };
     const n = ks.length;   // broches réparties sur la LARGEUR DU BLOC VERT (x 0..108), pas sur tout le composant
     return ks.map((k, i) => ({ x: c.x + (n === 1 ? 54 : 10 + i * (88 / (n - 1))), y: c.y + H, to: c[k], col: col[k], l: MLAB[k] }));
   }
   if (c.type === 'rgb') { const ks = [['pinR', 'R', '#ff4d4d'], ['pinG', 'G', '#3ddc6a'], ['pinB', 'B', '#4d8dff']]; return ks.map(([k, l, col], i) => ({ x: c.x + 42 + i * 75, y: c.y + H, to: c[k], col, l })); }   // alignées sur le centre de chaque LED
   if (TYPES[c.type].i2c) return [{ x: c.x + 40, y: c.y + TYPES[c.type].size[1], to: 'D14', col: '#3a8bff', l: 'SDA' }, { x: c.x + 64, y: c.y + TYPES[c.type].size[1], to: 'D15', col: '#e0a458', l: 'SCL' }];
-  if (c.type === 'serial6') return [{ x: c.x + 50, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RXD←TX' }, { x: c.x + 106, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TXD→RX' }];
-  if (c.type === 'dfplayer') return [{ x: c.x + 56, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RX←TX' }, { x: c.x + 120, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TX→RX' }];
-  if (c.type === 'joystick') { const ks = [['pinUp', '↑'], ['pinDown', '↓'], ['pinLeft', '←'], ['pinRight', '→']]; return ks.map(([k, l], i) => ({ x: c.x + 16 + i * ((W - 32) / 3), y: c.y + H, to: c[k], col: '#d87ad8', l })); }
-  if (c.type === 'ws2815' || c.type === 'mcp4822') return [{ x: c.x + 40, y: c.y + H, to: 'D13', col: '#e0a458', l: 'SCK' }, { x: c.x + 98, y: c.y + H, to: 'D11', col: '#3a8bff', l: c.type === 'ws2815' ? 'DIN' : 'SDI' }, { x: c.x + 156, y: c.y + H, to: c.cs || 'D10', col: '#d87ad8', l: 'CS' }];
+  if (c.type === 'serial6') return [{ x: c.x + 106, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RXD←TX' }, { x: c.x + 50, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TXD→RX' }];
+  if (c.type === 'dfplayer') return [{ x: c.x + 120, y: c.y + H, to: 'D1', col: '#e0a458', l: 'RX←TX' }, { x: c.x + 56, y: c.y + H, to: 'D0', col: '#3a8bff', l: 'TX→RX' }];
+  if (c.type === 'joystick') { const ks = [['pinUp', '↑'], ['pinDown', '↓'], ['pinLeft', '←'], ['pinRight', '→']]; return byWire(ks, ([k]) => c[k]).map(([k, l], i) => ({ x: c.x + 16 + i * ((W - 32) / 3), y: c.y + H, to: c[k], col: '#d87ad8', l })); }
+  if (c.type === 'ws2815' || c.type === 'mcp4822') {
+    const ws = c.type === 'ws2815', xs = ws ? [40, 98, 156] : [26, 65, 104], cs = c.cs || (ws ? 'D10' : 'D8');
+    return byWire([{ to: 'D13', col: '#e0a458', l: 'SCK' }, { to: 'D11', col: '#3a8bff', l: ws ? 'DIN' : 'SDI' }, { to: cs, col: '#d87ad8', l: 'CS·' + cs }], (q) => q.to)
+      .map((q, i) => ({ ...q, x: c.x + xs[i], y: c.y + H }));
+  }
   if (c.type === 'led') return [{ x: c.x + W / 2 - 5, y: c.y + H, to: c.pin, col: '#ff6a3d' }];   // patte la plus longue (anode)
   const [w, h] = TYPES[c.type].size;
   return [{ x: c.x + w / 2, y: c.y + h, to: c.pin, col: c.type === 'led' ? '#ff6a3d' : c.type === 'pot' ? '#4cc38a' : '#d87ad8' }];
@@ -716,7 +740,7 @@ function compSVG(c) {
     body = `<rect x="4" y="4" width="${w - 8}" height="34" rx="8" fill="#2b2e34" stroke="#4a4f58"/>
       <g data-role="toggle" style="cursor:pointer"><rect x="12" y="12" width="${w - 24}" height="18" rx="9" fill="${on ? '#2e8b57' : '#555a62'}" stroke="#20242a"/>
       <circle cx="${on ? w - 21 : 21}" cy="21" r="10" fill="#e9e5dc" stroke="#8a8e94"/></g>
-      <line x1="${w / 2}" y1="54" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`;
+      <line x1="${w / 2}" y1="38" x2="${w / 2}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`;
   } else if (c.type === 'pot') {
     const ang = -135 + c.volts / 3.3 * 270;
     body = `<rect x="5" y="2" width="${w - 10}" height="${w - 10}" rx="8" fill="#2257a8" stroke="#163d78"/>
@@ -725,7 +749,7 @@ function compSVG(c) {
       `;
   } else if (c.type === 'motor') {
     const t = compTerminalsRaw(c);                 // positions BRUTES : la rotation du groupe écarte les broches
-    const vert = rot % 180 !== 0;
+    const vert = rot % 180 !== 0, far = (i) => t.length > 4 && i % 2 === 1;
     body = `<rect x="-3" y="-4" width="240" height="87" rx="12" fill="none" stroke="#8a9790" stroke-width="1.5" opacity=".75"/>
       <rect x="0" y="0" width="108" height="78" rx="6" fill="#1f5c3a" stroke="#0d0d10"/>
       ${[0, 1, 2, 3, 4].map((i) => `<rect x="${20 + i * 7}" y="27" width="4" height="22" fill="#2a2d33"/>`).join('')}<rect x="18" y="47" width="36" height="6" fill="#3a3e46"/>
@@ -734,9 +758,10 @@ function compSVG(c) {
       <rect x="126" y="14" width="76" height="50" rx="8" fill="#9aa0a8" stroke="#555"/><rect x="126" y="14" width="10" height="50" rx="3" fill="#7d838b"/>
       <rect x="202" y="35" width="10" height="8" fill="#c9ccd1"/>
       <g class="rotor" transform="rotate(0 220 39)"><circle cx="220" cy="39" r="13" fill="#e8e3d6" stroke="#666"/><rect x="218" y="26" width="4" height="13" fill="#c33"/></g>
-      ${t.map((q, i) => { const lx = q.x - c.x, n = t.length, end = n > 1 ? (i === 0 ? -8 : i === n - 1 ? 8 : 0) : 0; return `<line x1="${lx}" y1="${h - 12}" x2="${lx}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>` + (vert
-        ? `<text x="${lx - 9}" y="112" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`        // 90° : au-dessus du fil (au plus proche) ; 270° : en-dessous
-        : `<text x="${lx + end}" y="97" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`); }).join('')}`;   // horizontal : extrémités écartées, descendues pour ne pas toucher les broches
+      ${t.map((q, i) => `<line x1="${q.x - c.x}" y1="${vert ? 84 : far(i) ? 97 : 106}" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`).join('')}`;
+    // Noms : au-dessus de chaque patte à 90°, en dessous à 270° ; à 0°/180° entre corps et patte, sur 2 rangées si serrés
+    const names = t.map((q, i) => { const m = rotPt(q.x - c.x, vert ? 101 : 118, rot, w, h);
+      return `<text x="${m[0]}" y="${rot === 90 ? m[1] - 3 : rot === 270 ? m[1] + 9 : rot === 0 ? (far(i) ? 94.5 : 104) : (far(i) ? 31 : 21.5)}" text-anchor="middle" font-size="9" fill="#8f8b83">${q.l}</text>`; }).join('');
     // Textes placés par rapport aux bords RÉELS des rectangles tournés (espace écran) : « Hacheur » en haut du vert,
     // « E » en bas dans le vert, vitesse + tension/courant dans le gris, « L298 » centré dans le rectangle noir.
     const cX = (x0, y0, x1, y1) => rotPt((x0 + x1) / 2, (y0 + y1) / 2, rot, w, h)[0];
@@ -744,7 +769,7 @@ function compSVG(c) {
     const gX = cX(3, 3, 105, 75), gTop = edgeY(3, 3, 105, 75, true), gBot = edgeY(3, 3, 105, 75, false);
     const sX = cX(136, 16, 202, 62), sTop = edgeY(136, 16, 202, 62, true);
     const bX = rotPt(77, 38, rot, w, h);
-    overlay = `<text x="${bX[0]}" y="${bX[1]}" text-anchor="middle" dominant-baseline="central" font-size="8" fill="#bbb">L298</text>
+    overlay = names + `<text x="${bX[0]}" y="${bX[1]}" text-anchor="middle" dominant-baseline="central" font-size="${vert ? 6.5 : 8}" fill="#bbb">L298</text>
       <text x="${gX}" y="${gTop + (vert ? 11 : 13)}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">Hacheur ${c.mode === 'serie' ? 'série' : 'pont H'}</text>
       <text x="${gX}" y="${gBot - (vert ? 4 : 6)}" text-anchor="middle" font-size="9" fill="#cfe9d8">E = ${fmt(+c.E, 1)} V</text>
       <text class="minfo" x="${sX}" y="${sTop + 15}" text-anchor="middle" font-size="10" font-weight="600" fill="#16181c">0 tr/min</text>
@@ -755,37 +780,48 @@ function compSVG(c) {
     body = `<rect x="0" y="6" width="${w}" height="40" rx="5" fill="#15171a" stroke="#3a3e46"/>
       ${(() => { const lsy = 10; return [0, 1, 2].map((i) => `<circle class="rgbglow" data-i="${i}" cx="${42 + i * 75}" cy="${24 + lsy}" r="32" fill="url(#glow)" color="#fff" opacity="0"/>
         <rect x="${28 + i * 75}" y="${12 + lsy}" width="28" height="24" rx="3" fill="#f2f0ea"/><circle class="rgbled" data-i="${i}" cx="${42 + i * 75}" cy="${24 + lsy}" r="8.5" fill="#333"/><text x="${42 + i * 75}" y="${10 + lsy + (rot === 0 ? -4 : rot === 180 ? -8 : rot === 90 || rot === 270 ? -3 : 0)}" text-anchor="middle" font-size="7.5" fill="#8f8b83">L${i + 1}</text>`).join(''); })()}
-      ${(() => { const [ldx, ldy] = rot === 0 ? [6, -20] : rot === 180 ? [-6, -20] : [0, 0]; return [['R', '#ff4d4d'], ['G', '#3ddc6a'], ['B', '#4d8dff']].map(([l, col], i) => { const x = 42 + i * 75; return `<line x1="${x}" y1="${rot === 0 ? 56 : 46}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x + ldx}" y="${h + 12 + ldy}" text-anchor="middle" font-size="10" font-weight="700" fill="${col}">${l}</text>`; }).join(''); })()}`;
+      ${(() => { const [ldx, ldy] = rot === 0 ? [6, -20] : rot === 180 ? [-6, -20] : [0, 0]; return [['R', '#ff4d4d'], ['G', '#3ddc6a'], ['B', '#4d8dff']].map(([l, col], i) => { const x = 42 + i * 75; return `<line x1="${x}" y1="46" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>${rot % 180 ? '' : `<text x="${x + ldx}" y="${h + 12 + ldy}" text-anchor="middle" font-size="10" font-weight="700" fill="${col}">${l}</text>`}`; }).join(''); })()}`;
     // « actif à 0/1 » placé par rapport au bord réel du rectangle (espace écran) : en haut à 0°, en bas sinon
     const cX = (x0, y0, x1, y1) => rotPt((x0 + x1) / 2, (y0 + y1) / 2, rot, w, h)[0];
     const edgeY = (x0, y0, x1, y1, top) => { const ys = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map((p) => rotPt(p[0], p[1], rot, w, h)[1]); return top ? Math.min(...ys) : Math.max(...ys); };
     // 0° : au-dessus du rectangle ; 180° : en-dessous ; 90°/270° : en bas À L'INTÉRIEUR du rectangle
     const ax = cX(3, 7, w - 3, 45);
     const ay = rot === 0 ? edgeY(3, 7, w - 3, 45, true) - 5 : rot === 180 ? edgeY(3, 7, w - 3, 45, false) + 12 : edgeY(3, 7, w - 3, 45, false) - 14;
-    overlay = `<text x="${ax}" y="${ay}" text-anchor="middle" font-size="8.5" fill="#8f8b83">${c.common === 'anode' ? 'actif à 0' : 'actif à 1'}</text>`;
+    overlay = `<text x="${ax}" y="${ay}" text-anchor="middle" font-size="8.5" fill="#8f8b83">${c.common === 'anode' ? 'actif à 0' : 'actif à 1'}</text>`
+      + (rot % 180 ? pinNames([['R', '#ff4d4d'], ['G', '#3ddc6a'], ['B', '#4d8dff']].map(([l, col], i) => ({ x: 42 + i * 75, l, col })), rot, w, h, 46, 10) : '');
   } else if (c.type === 'serial6') {
-    const rx = esc((c._rxline || '').slice(-18));
-    body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#143a52" stroke="#0d0d10"/>
-      <text x="8" y="18" font-size="11" font-weight="600" fill="#fff">Module série</text>
-      <circle class="s6tx" cx="${w - 42}" cy="14" r="5" fill="#333"/><text x="${w - 34}" y="18" font-size="8" fill="#9fb4c4">émis</text>
-      <circle class="s6rx" cx="${w - 42}" cy="30" r="5" fill="#333"/><text x="${w - 34}" y="34" font-size="8" fill="#9fb4c4">reçu MCU</text>
-      <text x="8" y="36" font-size="9" fill="#bcd3e4">→ ${esc(c.send ? (c.period + ' ms') : 'arrêté')}</text>
-      <text class="s6rxt" x="8" y="52" font-size="9" fill="#e9e5dc" font-family="monospace">${rx}</text>
-      <line x1="50" y1="${h - 14}" x2="50" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="106" y1="${h - 14}" x2="106" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
-      <text x="50" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D1</text><text x="106" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D0</text>`;
+    body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#143a52" stroke="#0d0d10"/>${uartStubs([50, 106], h)}`;
+    // Textes et témoins en espace écran : même lecture à tous les angles. 0°/180° en largeur, 90°/270° empilés
+    const q = [rotPt(0, 0, rot, w, h), rotPt(w, h - 14, rot, w, h)];
+    const L = Math.min(q[0][0], q[1][0]), T = Math.min(q[0][1], q[1][1]), vert = rot % 180 !== 0, mx = L + (h - 14) / 2;
+    const ttl = (x, y, a, t) => `<text x="${x}" y="${y}" text-anchor="${a}" font-size="11" font-weight="600" fill="#fff">${t}</text>`;
+    const led = (cls, x, y, t) => `<circle class="${cls}" cx="${x}" cy="${y}" r="5" fill="#333"/><text x="${x + 8}" y="${y + 3}" font-size="8" fill="#9fb4c4">${t}</text>`;
+    const per = (x, y, a) => `<text x="${x}" y="${y}" text-anchor="${a}" font-size="9" fill="#bcd3e4">→ ${esc(c.send ? (c.period + ' ms') : 'arrêté')}</text>`;
+    const rxs = (x, y) => s6Lines(c).map((t, i) => `<text class="s6rxt" x="${x}" y="${y + 12 * i}" font-size="9" fill="#e9e5dc" font-family="monospace">${esc(t)}</text>`).join('');
+    overlay = (vert
+      ? ttl(mx, T + 13, 'middle', 'Module') + ttl(mx, T + 25, 'middle', 'série') + led('s6tx', L + 11, T + 43, 'émis') + led('s6rx', L + 11, T + 60, 'reçu MCU') + per(mx, T + 88, 'middle') + rxs(L + 7, T + 114)
+      : ttl(L + 8, T + 14, 'start', 'Module série') + led('s6tx', L + w - 54, T + 11, 'émis') + led('s6rx', L + w - 54, T + 29, 'reçu MCU') + per(L + 8, T + 33, 'start') + rxs(L + 8, T + 53))
+      + uartNames([50, 106], rot, w, h);
   } else if (c.type === 'dfplayer') {
     const playing = c.state === 'play';
     const icon = playing ? '▶' : c.state === 'pause' ? '⏸' : '⏹';
     const lbl = playing ? 'Lecture' : c.state === 'pause' ? 'Pause' : 'Arrêt';
+    const nf = (c._files && c._files.length) || 0;
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#123a5c" stroke="#0d0d10"/>
-      <text x="8" y="16" font-size="11" font-weight="600" fill="#fff">DFPlayer Mini</text>
-      <rect x="8" y="24" width="30" height="42" rx="2" fill="#0c0c0e" stroke="#2a4a66"/><text x="23" y="44" text-anchor="middle" font-size="7" fill="#6a89a8">microSD</text><text x="23" y="58" text-anchor="middle" font-size="8" font-weight="700" fill="${(c._files && c._files.length) ? '#6fdc9b' : '#5a6b78'}">${(c._files && c._files.length) || 0} ♪</text>
-      <circle class="dfspk" cx="${w - 32}" cy="44" r="18" fill="#2a2d33" stroke="#7a8794" stroke-width="1.5"/><circle cx="${w - 32}" cy="44" r="6" fill="#15171a"/>
-      <text x="48" y="34" font-size="10" fill="#cfe3f4">Piste <tspan class="dftrk" font-weight="700" fill="#fff">${c.track || '--'}</tspan></text>
-      <text x="48" y="50" font-size="10" fill="#cfe3f4">Vol <tspan class="dfvol" font-weight="700" fill="#fff">${c.vol ?? '--'}</tspan>/30</text>
-      <text class="dfstate" x="48" y="66" font-size="10.5" font-weight="700" fill="${playing ? '#6fdc9b' : '#e0a458'}">${icon} ${lbl}</text>
-      <line x1="56" y1="${h - 14}" x2="56" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="120" y1="${h - 14}" x2="120" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
-      <text x="56" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D1</text><text x="120" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">D0</text>`;
+      ${uartStubs([56, 120], h)}`;
+    // Textes et symboles en espace écran : même lecture à tous les angles. 0°/180° en largeur, 90°/270° empilés
+    const q = [rotPt(0, 0, rot, w, h), rotPt(w, h - 14, rot, w, h)];
+    const L = Math.min(q[0][0], q[1][0]), T = Math.min(q[0][1], q[1][1]), vert = rot % 180 !== 0, mx = L + (h - 14) / 2;
+    const sd = (x, y) => `<rect x="${x}" y="${y}" width="34" height="42" rx="2" fill="#0c0c0e" stroke="#2a4a66"/><text x="${x + 17}" y="${y + 18}" text-anchor="middle" font-size="7" fill="#6a89a8">microSD</text><text x="${x + 17}" y="${y + 33}" text-anchor="middle" font-size="8" font-weight="700" fill="${nf ? '#6fdc9b' : '#5a6b78'}">${nf} ♪</text>`;
+    const spk = (x, y) => `<circle class="dfspk" cx="${x}" cy="${y}" r="18" fill="#2a2d33" stroke="#7a8794" stroke-width="1.5"/><circle cx="${x}" cy="${y}" r="6" fill="#15171a"/>`;
+    const info = (x, y, dy, a) => `<text x="${x}" y="${y}" text-anchor="${a}" font-size="10" fill="#cfe3f4">Piste <tspan class="dftrk" font-weight="700" fill="#fff">${c.track || '--'}</tspan></text>
+      <text x="${x}" y="${y + dy}" text-anchor="${a}" font-size="10" fill="#cfe3f4">Vol <tspan class="dfvol" font-weight="700" fill="#fff">${c.vol ?? '--'}</tspan>/30</text>
+      <text class="dfstate" x="${x}" y="${y + 2 * dy}" text-anchor="${a}" font-size="10" font-weight="700" fill="${playing ? '#6fdc9b' : '#e0a458'}">${icon} ${lbl}</text>`;
+    const ttl = (x, y, a, t) => `<text x="${x}" y="${y}" text-anchor="${a}" font-size="11" font-weight="600" fill="#fff">${t}</text>`;
+    overlay = vert
+      ? ttl(mx, T + 13, 'middle', 'DFPlayer') + ttl(mx, T + 25, 'middle', 'Mini') + sd(mx - 17, T + 32) + info(mx, T + 90, 14, 'middle') + spk(mx, T + 148)
+      : ttl(L + 8, T + 14, 'start', 'DFPlayer Mini') + sd(L + 8, T + 26) + info(L + 52, T + 36, 15, 'start') + spk(L + w - 32, T + 45);
+    overlay += uartNames([56, 120], rot, w, h);
   } else if (c.type === 'joystick') {
     const col = (on) => on ? '#e0a458' : '#3a3f47';
     const tri = { up: '49,28 71,28 60,14', down: '49,80 71,80 60,94', left: '28,43 28,65 14,54', right: '92,43 92,65 106,54' };
@@ -797,33 +833,64 @@ function compSVG(c) {
       <circle cx="60" cy="54" r="22" fill="none" stroke="#44474f" stroke-dasharray="3 3"/>
       <circle data-role="j-stick" cx="${kx}" cy="${ky}" r="16" fill="#4a4f58" stroke="#8a8e94" stroke-width="2" style="cursor:grab"/>
       <circle cx="${kx}" cy="${ky}" r="6.5" fill="#d8dadf" style="pointer-events:none"/>
-      ${(() => { const [adx, ady] = rot === 0 ? [6, -20] : rot === 180 ? [-6, -20] : [0, 0]; return t.map((q) => `<line x1="${q.x - c.x}" y1="102" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${q.x - c.x + adx}" y="${h + 11 + ady}" text-anchor="middle" font-size="10" fill="#8f8b83">${q.l}</text>`).join(''); })()}`;
+      ${(() => { const [adx, ady] = rot === 0 ? [8, -20] : rot === 180 ? [-8, -20] : [0, 0]; return t.map((q) => `<line x1="${q.x - c.x}" y1="102" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>${rot % 180 ? '' : `<text x="${q.x - c.x + adx}" y="${h + 11 + ady}" text-anchor="middle" font-size="10" fill="#8f8b83">${q.l}</text>`}`).join(''); })()}`;
+    if (rot % 180) overlay = pinNames(t.map((q) => ({ x: q.x - c.x, l: q.l })), rot, w, h, 102, 10);
   } else if (c.type === 'ws2815') {
     const px = c._pix || [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#15181c" stroke="#0d0d10"/>
-      <text x="8" y="16" font-size="10" font-weight="600" fill="#fff">Ruban WS2815 · 5 LED RGB</text>
-      ${px.map((p, k) => { const cx = 28 + k * 38; return `<rect x="${cx - 15}" y="26" width="30" height="24" rx="4" fill="#0a0c0e" stroke="#2a2f37"/><circle class="wsled" data-i="${k}" cx="${cx}" cy="38" r="8.5" fill="rgb(${p[0]},${p[1]},${p[2]})" stroke="#000"/><text x="${cx}" y="60" text-anchor="middle" font-size="7" fill="#8f8b83">${k}</text>`; }).join('')}
-      ${[['40', 'SCK'], ['98', 'DIN'], ['156', 'CS·' + (c.cs || 'D10')]].map(([x, l]) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${l}</text>`).join('')}`;
+      ${px.map((p, k) => { const cx = 28 + k * 38, nx = cx + (rot === 0 ? 9 : 0), ny = rot === 0 ? 54 : rot === 180 ? 10 : 14; return `<rect x="${cx - 15}" y="18" width="30" height="24" rx="4" fill="#0a0c0e" stroke="#2a2f37"/><circle class="wsled" data-i="${k}" cx="${cx}" cy="30" r="8.5" fill="rgb(${p[0]},${p[1]},${p[2]})" stroke="#000"/><text x="${nx}" y="${ny}" text-anchor="middle" font-size="7" fill="#8f8b83">${k}</text>`; }).join('')}
+      ${compTerminalsRaw(c).map((q) => `<line x1="${q.x - c.x}" y1="${h - 14}" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`).join('')}`;
+    // Nom « WS2815 » toujours en haut du rectangle, centré (espace écran, hors groupe tourné)
+    const ys = [[2, 2], [w - 2, 2], [2, h - 16], [w - 2, h - 16]].map((p) => rotPt(p[0], p[1], rot, w, h));
+    const sTop = Math.min(...ys.map((p) => p[1])), sMidX = rotPt(w / 2, (h - 14) / 2, rot, w, h)[0];
+    overlay = `<text x="${sMidX}" y="${sTop + 11 + (rot === 90 ? -5 : 0)}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">WS2815</text>` + pinNames(compTerminalsRaw(c).map((q) => ({ x: q.x - c.x, l: q.l })), rot, w, h);
   } else if (c.type === 'mcp4822') {
-    const bar = (v) => Math.round(Math.max(0, Math.min(1, v / 4.096)) * 120);
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="#143a2e" stroke="#0d0d10"/>
-      <text x="8" y="16" font-size="10" font-weight="600" fill="#fff">MCP4822 · DAC 12 bits</text>
-      <text x="8" y="37" font-size="9" fill="#bcd3e4">VOUTA</text>
-      <rect x="46" y="28" width="120" height="10" rx="3" fill="#0d241c" stroke="#2a6b4e"/><rect class="mcpba" x="46" y="28" width="${bar(c._va)}" height="10" rx="3" fill="#3dff7a"/>
-      <text class="mcpva" x="${w - 6}" y="37" text-anchor="end" font-size="9" fill="#e9e5dc">${fmt(c._va, 3)} V</text>
-      <text x="8" y="57" font-size="9" fill="#bcd3e4">VOUTB</text>
-      <rect x="46" y="48" width="120" height="10" rx="3" fill="#0d241c" stroke="#2a6b4e"/><rect class="mcpbb" x="46" y="48" width="${bar(c._vb)}" height="10" rx="3" fill="#3dff7a"/>
-      <text class="mcpvb" x="${w - 6}" y="57" text-anchor="end" font-size="9" fill="#e9e5dc">${fmt(c._vb, 3)} V</text>
-      ${[['33', 'A'], ['53', 'B']].map(([y, l]) => `<line x1="${w}" y1="${y}" x2="${w + 12}" y2="${y}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${w + 12}" cy="${y}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${w + 12}" y="${+y - 7}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`).join('')}
-      ${[['40', 'SCK'], ['98', 'SDI'], ['156', 'CS·' + (c.cs || 'D8')]].map(([x, l]) => `<line x1="${x}" y1="${h - 14}" x2="${x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><text x="${x}" y="${h + 12}" text-anchor="middle" font-size="9" fill="#8f8b83">${l}</text>`).join('')}`;
+      ${rot !== 0 ? '' : [['33', 'A'], ['53', 'B']].map(([y, l]) => `<line x1="${w}" y1="${y}" x2="${w + 12}" y2="${y}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${w + 12}" cy="${y}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${w + 12}" y="${+y - 7}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`).join('')}
+      ${compTerminalsRaw(c).map((q) => `<line x1="${q.x - c.x}" y1="${h - 14}" x2="${q.x - c.x}" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`).join('')}`;
+    // Titre + valeurs VOUTA/VOUTB en espace écran : lisibles et sans chevauchement quelle que soit la rotation
+    const cs4 = [[0, 0], [w, 0], [0, h - 14], [w, h - 14]].map((p) => rotPt(p[0], p[1], rot, w, h));
+    const sTop = Math.min(...cs4.map((p) => p[1])), sBot = Math.max(...cs4.map((p) => p[1])), sRight = Math.max(...cs4.map((p) => p[0]));
+    const sMid = rotPt(w / 2, (h - 14) / 2, rot, w, h), vert = rot === 90 || rot === 270;
+    // Lignes VOUT : 0°/180° collées à droite ; 90° en bas à droite ; 270° deux colonnes en bas (voir plus loin)
+    const vx = rot === 90 ? sRight - 6 : w - 6, vanch = 'end';
+    const vyA = rot === 90 ? sBot - 22 : sMid[1] + 2, vyB = rot === 90 ? sBot - 8 : sMid[1] + 16;
+    const vlbl = (ch) => `V<tspan font-size="5.5" dy="2">OUT</tspan><tspan dy="-2">${ch} </tspan>`;
+    // Broches A/B en espace écran : 180° à droite (même écart qu'à 0°), 270° en bas sous leur colonne
+    const sLeft = Math.min(...cs4.map((p) => p[0])), colA = sLeft + 19, colB = sRight - 19;
+    const pinR = (l, yy) => `<line x1="${w}" y1="${yy}" x2="${w + 12}" y2="${yy}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${w + 12}" cy="${yy}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${w + 12}" y="${yy - 7}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`;
+    const pinB = (l, xx) => `<line x1="${xx}" y1="${sBot}" x2="${xx}" y2="${sBot + 12}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${xx}" cy="${sBot + 12}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${xx + 10}" y="${sBot + 15}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`;
+    // 90° : broches à droite, à hauteur exacte de chaque ligne VOUT, lettre à droite de la pastille
+    const pinL = (l, yy) => `<line x1="${sRight}" y1="${yy}" x2="${sRight + 12}" y2="${yy}" stroke="#b9bcc2" stroke-width="2"/><circle cx="${sRight + 12}" cy="${yy}" r="4" fill="#3dff7a" stroke="#0d0d10"/><text x="${sRight + 22}" y="${yy + 3}" text-anchor="middle" font-size="8" fill="#8f8b83">${l}</text>`;
+    const dacPins = rot === 90 ? pinL('A', vyA - 3) + pinL('B', vyB - 3) : rot === 180 ? pinR('A', sMid[1] - 3) + pinR('B', sMid[1] + 17) : rot === 270 ? pinB('A', colA) + pinB('B', colB) : '';
+    let nameSvg;
+    if (vert) {
+      // 90°/270° : "MCP4822" puis "DAC 12bits" en haut
+      nameSvg = `<text x="${sMid[0]}" y="${sTop + 10}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">MCP4822</text>
+        <text x="${sMid[0]}" y="${sTop + 20}" text-anchor="middle" font-size="8" font-weight="600" fill="#fff">DAC 12bits</text>`;
+    } else {
+      nameSvg = `<text x="${sMid[0]}" y="${sTop + 10}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">MCP4822 · <tspan font-size="8">DAC 12 bits</tspan></text>`;
+    }
+    // 270° : VOUTA en bas à gauche, VOUTB en bas à droite, chacun sur 2 lignes (nom puis valeur)
+    const vcol = (ch, cls, v, x) => `<text x="${x}" y="${sBot - 19}" text-anchor="middle" font-size="8" fill="#bcd3e4">${vlbl(ch).replace(' </tspan>', '</tspan>')}</text><text class="${cls}" x="${x}" y="${sBot - 7}" text-anchor="middle" font-size="8" fill="#bcd3e4">${fmt(v || 0, 3)} V</text>`;
+    if (rot === 270) overlay = nameSvg + dacPins + vcol('A', 'mcpva', c._va, colA) + vcol('B', 'mcpvb', c._vb, colB);
+    else overlay = `${nameSvg}${dacPins}
+      <text x="${vx}" y="${vyA}" text-anchor="${vanch}" font-size="8" fill="#bcd3e4">${vlbl('A')}<tspan class="mcpva">${fmt(c._va || 0, 3)} V</tspan></text>
+      <text x="${vx}" y="${vyB}" text-anchor="${vanch}" font-size="8" fill="#bcd3e4">${vlbl('B')}<tspan class="mcpvb">${fmt(c._vb || 0, 3)} V</tspan></text>`;
+    overlay += pinNames(compTerminalsRaw(c).map((q) => ({ x: q.x - c.x, l: q.l })), rot, w, h);
   } else {
     const col = c.type === 'vl53' ? '#5b2b82' : c.type === 'lsm' ? '#1b4f8f' : c.type === 'minimu9' ? '#7a3b1b' : '#1b5e4a';
     body = `<rect x="0" y="0" width="${w}" height="${h - 14}" rx="6" fill="${col}" stroke="#0d0d10"/>
-      ${c.type === 'vl53' ? `<rect x="${w / 2 - 14}" y="14" width="28" height="18" rx="3" fill="#111"/><circle cx="${w / 2 - 6}" cy="23" r="4" fill="#3a2a55"/><circle cx="${w / 2 + 6}" cy="23" r="4" fill="#552a2a"/>` : `<rect x="${w / 2 - 11}" y="14" width="22" height="22" rx="2" fill="#111"/>`}
-      <text x="${w / 2}" y="${h - 22}" text-anchor="middle" font-size="12" font-weight="600" fill="#fff">${TYPES[c.type].label}</text>
+      ${c.type === 'vl53' ? `<rect x="${w / 2 - 14}" y="24" width="28" height="18" rx="3" fill="#111"/><circle cx="${w / 2 - 6}" cy="33" r="4" fill="#3a2a55"/><circle cx="${w / 2 + 6}" cy="33" r="4" fill="#552a2a"/>` : `<rect x="${w / 2 - 11}" y="${rot === 180 ? h - 58 : 22}" width="22" height="22" rx="2" fill="#111"/>`}
       <circle cx="40" cy="${h - 14}" r="3" fill="#c9a15b"/><circle cx="64" cy="${h - 14}" r="3" fill="#c9a15b"/>
-      <line x1="40" y1="${h - 14}" x2="40" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="64" y1="${h - 14}" x2="64" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>
-      <text x="34" y="${h + 12}" font-size="9" fill="#8f8b83">SDA</text><text x="58" y="${h + 12}" font-size="9" fill="#8f8b83">SCL</text>`;
+      <line x1="40" y1="${h - 14}" x2="40" y2="${h}" stroke="#b9bcc2" stroke-width="2"/><line x1="64" y1="${h - 14}" x2="64" y2="${h}" stroke="#b9bcc2" stroke-width="2"/>`;
+    // Nom du capteur toujours en haut du rectangle coloré (espace écran, hors groupe tourné)
+    const ys = [[2, 2], [w - 2, 2], [2, h - 16], [w - 2, h - 16]].map((p) => rotPt(p[0], p[1], rot, w, h));
+    const sTop = Math.min(...ys.map((p) => p[1])), sMidX = rotPt(w / 2, (h - 14) / 2, rot, w, h)[0];
+    overlay = c.type === 'minimu9' && (rot === 90 || rot === 270)
+      ? ['Pololu', 'MinIMU-9', 'v5'].map((ln, k) => `<text x="${sMidX}" y="${sTop + 11 + k * 11}" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">${ln}</text>`).join('')
+      : `<text x="${sMidX}" y="${sTop + 11}" text-anchor="middle" font-size="${c.type === 'lsm' && rot % 180 ? 10.5 : 12}" font-weight="600" fill="#fff">${TYPES[c.type].label}</text>`;
+    overlay += pinNames([{ x: 40, l: 'SDA', side: rot === 180 ? 1 : -1 }, { x: 64, l: 'SCL', side: rot === 180 ? -1 : 1 }], rot, w, h);
   }
   // Étiquette de liaison des composants simples : placée en espace écran, centrée sous la broche,
   // pour rester lisible et ne pas chevaucher le corps quelle que soit la rotation.
@@ -833,7 +900,7 @@ function compSVG(c) {
       // « GND » placé par rapport au milieu de la petite patte (anode = patte longue reçoit le fil) :
       // à 270° juste au-dessus, à 90° juste en-dessous, remonté à 0°, descendu et à gauche à 180°.
       const r = rotPt(w / 2 + 5, h / 2 + 15, rot, w, h);
-      const off = { 0: [3, 0, 'start'], 90: [0, 10, 'middle'], 180: [-13, 8, 'end'], 270: [6, -4, 'middle'] }[rot] || [3, 0, 'start'];
+      const off = { 0: [3, 0, 'start'], 90: [-3, 10, 'middle'], 180: [-13, 8, 'end'], 270: [6, -6, 'middle'] }[rot] || [3, 0, 'start'];
       overlay = `<text x="${r[0] + off[0]}" y="${r[1] + off[1]}" text-anchor="${off[2]}" dominant-baseline="middle" font-size="9" fill="#8f8b83">GND</text>`;
     } else {
       // Le fil part verticalement (en écran) depuis le x du terminal : on décale l'étiquette du
@@ -849,18 +916,18 @@ function compSVG(c) {
       } else {
         gnd = `<text x="${tp[0] + sgn * 15}" y="${tp[1]}" text-anchor="${sgn > 0 ? 'start' : 'end'}" dominant-baseline="middle" font-size="9" fill="${c.type === 'pot' ? '#e9e5dc' : '#8f8b83'}">${txt}</text>`;
       }
-      // ON/OFF de l'interrupteur : à 0° sous le bouton ; à 90/180/270 sous la patte
+      // ON/OFF de l'interrupteur : à 0° à droite de la patte, au-dessus de → GND ; à 90/180/270 sous la patte
       let oo = '';
       if (c.type === 'switch') {
         const on = !!c.on, oc = on ? '#6fdc9b' : '#8f8b83', lbl = on ? 'ON' : 'OFF';
         oo = rot === 0
-          ? `<text x="${w / 2}" y="50" text-anchor="middle" font-size="9" fill="${oc}">${lbl}</text>`
+          ? `<text x="${w / 2 + 5}" y="53" text-anchor="start" font-size="9" fill="${oc}">${lbl}</text>`
           : `<text x="${tp[0] + 4}" y="${tp[1] + 13}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="${oc}">${lbl}</text>`;   // sous la patte, juste à droite du fil
       }
       overlay = gnd + oo;
     }
   }
-  const lab = TYPES[c.type].i2c ? (TYPES[c.type].i2c2 ? `0x${TYPES[c.type].i2c.toString(16)} · 0x${TYPES[c.type].i2c2.toString(16)}` : `0x${TYPES[c.type].i2c.toString(16)}`) : c.type === 'motor' ? 'Moteur CC + Hacheur' : c.type === 'rgb' ? `R ${c.pinR} · G ${c.pinG} · B ${c.pinB}` : c.type === 'serial6' ? 'USART6 · D0/D1' : c.type === 'dfplayer' ? 'USART6 · D1→RX' : c.type === 'joystick' ? `${c.pinUp}/${c.pinDown}/${c.pinLeft}/${c.pinRight}` : (c.type === 'ws2815' || c.type === 'mcp4822') ? 'SPI2 · D11/D13' : c.pin;
+  const lab = TYPES[c.type].i2c ? (TYPES[c.type].i2c2 ? `0x${TYPES[c.type].i2c.toString(16)} · 0x${TYPES[c.type].i2c2.toString(16)}` : `0x${TYPES[c.type].i2c.toString(16)}`) : c.type === 'motor' ? 'Moteur CC + Hacheur' : c.type === 'rgb' ? `R ${c.pinR} · G ${c.pinG} · B ${c.pinB}` : c.type === 'serial6' || c.type === 'dfplayer' ? 'USART6 · D0/D1' : c.type === 'joystick' ? `${c.pinUp}/${c.pinDown}/${c.pinLeft}/${c.pinRight}` : (c.type === 'ws2815' || c.type === 'mcp4822') ? 'SPI2 · D11/D13' : c.pin;
   const rotg = rot ? ` transform="rotate(${rot} ${w / 2} ${h / 2})"` : '';
   const labY = (rot % 180 ? (h - w) / 2 : 0) - 10;   // au-dessus de la boîte après rotation
   // Garde chaque texte du composant horizontal malgré la rotation : on le contre-tourne de
@@ -870,14 +937,49 @@ function compSVG(c) {
     const gx = /\bx="(-?[\d.]+)"/.exec(a), gy = /\by="(-?[\d.]+)"/.exec(a);
     return `<text${a} transform="rotate(${-rot} ${gx ? gx[1] : 0} ${gy ? gy[1] : 0})">`;
   }) : svg;
-  return `<g class="comp" data-id="${c.id}" transform="translate(${c.x} ${c.y})" style="cursor:grab"><g${rotg}>${upright(frame)}${upright(body)}</g>${overlay}<text x="${w / 2}" y="${labY - (c.type === 'rgb' && rot === 180 ? 5 : 0)}" text-anchor="middle" font-size="11" fill="#cfcac0">${esc(lab)}</text></g>`;
+  return `<g class="comp" data-id="${c.id}" transform="translate(${c.x} ${c.y})" style="cursor:grab"><g${rotg}>${upright(frame)}${upright(body)}</g>${overlay}<text x="${TYPES[c.type].i2c ? (rot % 180 ? (w - h) / 2 : 0) + 2 : w / 2}" y="${labY - (rot === 180 ? 4 + LANE * (compTerminalsRaw(c).length - 1) : rot === 270 && c.type === 'motor' ? 4 : 0)}" text-anchor="${TYPES[c.type].i2c ? 'start' : 'middle'}" font-size="11" fill="#cfcac0">${esc(lab)}</text></g>`;
 }
+const LANE = 7;                                            // écart entre deux fils voisins d'un même composant
+const WIRE_GAP = { ws2815: 24, mcp4822: 20, vl53: 8, lsm: 8, minimu9: 8 };   // 90° : recul des fils pour laisser la place aux noms de broches
 function renderWires() {
   // Fils orthogonaux arrondis vers le connecteur vertical de droite : horizontale depuis le
   // composant jusqu'à un couloir vertical situé à gauche de la colonne de plots, puis montée
   // dans ce couloir, puis horizontale jusqu'au plot.
   let k = 0;
-  $('wires').innerHTML = comps.flatMap((c) => compTerminals(c).map((t) => {
+  const wirePath = (d, col, p) => `<path d="${d}" fill="none" stroke="#0b0c0e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity=".6"/><path d="${d}" fill="none" stroke="${col}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${p.x}" cy="${p.y}" r="4" fill="${col}"/>`;
+  // Composant à plusieurs broches : fils emboîtés, un couloir par fil (jamais superposés). Les broches étant rangées
+  // dans l'ordre du connecteur (byWire), ils ne se croisent pas non plus.
+  // Boîte occupée par le corps à l'écran, et test « le couloir vertical tombe dans le corps, plot au-dessus »
+  const zone = (c) => { const [CW, CH] = TYPES[c.type].size, v = (c.rot || 0) % 180 !== 0, m = c.type === 'motor' ? 8 : 0, x = c.x + (v ? (CW - CH) / 2 : 0), y = c.y + (v ? (CH - CW) / 2 : 0);
+    return { l: x - m, r: x + (v ? CH : CW) + m, t: y - m, b: y + (v ? CW : CH) + (v ? m : 0) }; };
+  const blocked = (z, cx, py) => cx > z.l - 8 && cx < z.r + 16 && py < z.t - 45;
+  let nk = 0;
+  const nested = (c) => {
+    const rr = (c.rot || 0) % 360, z = zone(c), [, CH] = TYPES[c.type].size, shift = (nk++ % 2) * 3.5;
+    const raw = compTerminalsRaw(c), ord = raw.map((_, i) => i).sort((a, b) => raw[b].x - raw[a].x);   // rang 0 = broche de droite à 0° (à gauche à 180°)
+    const gap = WIRE_GAP[c.type] || 0;
+    const ws = compTerminals(c).map((t, i) => {
+      const n = (rr === 180 ? raw.length - 1 - ord.indexOf(i) : ord.indexOf(i)) * LANE, p = pinPos(t.to);
+      const ey = rr === 0 ? c.y + CH + 6 + n : rr === 180 ? c.y - 6 - n : rr === 90 ? z.b + 6 + n : t.y;
+      return { t, p, ey, up: p.y < ey, ox: rr === 90 ? t.x - gap - n : t.x };
+    });
+    // 180°, plots alim/analogiques situés à gauche du composant : ces fils partent vers la gauche, on inverse leurs couloirs
+    const left = rr === 180 ? ws.filter((q) => q.p.x === XA && q.t.x > XA - 24).sort((a, b) => a.ey - b.ey) : [];
+    const le = left.map((q) => q.ey); left.forEach((q, i) => { q.y1 = le[le.length - 1 - i]; });
+    return ws.map((q) => {
+      const { t, p, ey: e0, ox } = q, ey = q.y1 ?? e0, same = ws.filter((o) => o !== q && o.p.x === p.x && o.up === q.up);
+      const j = same.filter((o) => q.up ? o.ey > e0 : o.ey < e0).length;
+      const cx = p.x - 24 - shift - LANE * j, sy = Math.sign(p.y - ey) || 1, r = Math.min(8, Math.abs(p.y - ey) / 2);
+      if (rr !== 180 && blocked(z, cx, p.y)) {   // contourner le corps par la droite puis par le haut
+        const m = LANE * same.filter((o) => o.ey < e0).length, rx = Math.max(z.r, t.x) + 8 + m, ty = z.t - 26 - m;   // au-dessus du titre extérieur
+        return wirePath(`M${t.x} ${t.y} H${ox} V${ey} H${rx} V${ty} H${cx} V${p.y} H${p.x}`, t.col, p);
+      }
+      const sx = Math.sign(cx - ox) || 1;
+      return wirePath(`M${t.x} ${t.y} H${ox} V${ey} ` + (Math.abs(cx - ox) < 16 ? `H${cx} V${p.y} H${p.x}`
+        : `H${cx - sx * r} Q${cx} ${ey} ${cx} ${ey + sy * r} V${p.y - sy * r} Q${cx} ${p.y} ${cx + r} ${p.y} H${p.x}`), t.col, p);
+    });
+  };
+  $('wires').innerHTML = comps.flatMap((c) => compTerminalsRaw(c).length > 1 || (() => { const t = compTerminalsRaw(c)[0]; if (!t) return false; const q = pinPos(t.to); return (c.rot || 0) % 360 !== 180 && blocked(zone(c), q.x - 24, q.y); })() ? nested(c) : compTerminals(c).map((t) => {
     const p = pinPos(t.to), i = k++ % 6, r = 8;
     // Le fil sort d'abord de la boîte englobante du composant (vers le bas, ou le haut à 180°)
     // par une amorce verticale, puis file à l'horizontale : il ne traverse jamais le corps.
@@ -890,7 +992,7 @@ function renderWires() {
     const d = lead + ((Math.abs(cx - t.x) < 2 * r || Math.abs(p.y - ey) < 2 * r)
       ? `H${cx} V${p.y} H${p.x}`
       : `H${cx - sx1 * r} Q${cx} ${ey} ${cx} ${ey + sy * r} V${p.y - sy * r} Q${cx} ${p.y} ${cx + sx2 * r} ${p.y} H${p.x}`);
-    return `<path d="${d}" fill="none" stroke="#0b0c0e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity=".6"/><path d="${d}" fill="none" stroke="${t.col}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${p.x}" cy="${p.y}" r="4" fill="${t.col}"/>`;
+    return wirePath(d, t.col, p);
   })).join('');
 }
 function renderComps() { $('comps').innerHTML = comps.map(compSVG).join(''); renderWires(); }
@@ -1402,7 +1504,7 @@ function frameUI(now) {
       const lit = (t) => (t != null && board.time - t < 0.2) ? 1 : 0.15;
       g.querySelector('.s6tx')?.setAttribute('fill', lit(c._txAt) > 0.5 ? '#3dff7a' : '#333');
       g.querySelector('.s6rx')?.setAttribute('fill', lit(c._rxAt) > 0.5 ? '#ffd60a' : '#333');
-      const rt = g.querySelector('.s6rxt'); if (rt) rt.textContent = (c._rxline || '').slice(-18);
+      const ln = s6Lines(c); g.querySelectorAll('.s6rxt').forEach((e, i) => { e.textContent = ln[i] || ''; });
     }
     if (c.type === 'dfplayer') {
       const tk = g.querySelector('.dftrk'); if (tk) tk.textContent = c.track || '--';
@@ -1416,9 +1518,6 @@ function frameUI(now) {
       for (let i = 0; i < 5; i++) { const p = px[i] || [0, 0, 0]; g.querySelector(`.wsled[data-i="${i}"]`)?.setAttribute('fill', `rgb(${p[0]},${p[1]},${p[2]})`); }
     }
     if (c.type === 'mcp4822') {
-      const bw = (v) => Math.round(Math.max(0, Math.min(1, v / 4.096)) * 120);
-      g.querySelector('.mcpba')?.setAttribute('width', bw(c._va || 0));
-      g.querySelector('.mcpbb')?.setAttribute('width', bw(c._vb || 0));
       const ta = g.querySelector('.mcpva'); if (ta) ta.textContent = fmt(c._va || 0, 3) + ' V';
       const tb = g.querySelector('.mcpvb'); if (tb) tb.textContent = fmt(c._vb || 0, 3) + ' V';
     }
